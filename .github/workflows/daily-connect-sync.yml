@@ -1,0 +1,107 @@
+name: Daily HK Connect Rolling Forecast & Sync
+
+on:
+  schedule:
+    # 周一至周五 18:30 HKT（UTC 10:30）：港股收盘且日线落齐后运行，错开 20:10 CCASS 晚班爬虫
+    - cron: "30 10 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      skip_fetch:
+        description: "仅用仓库现有缓存重算并同步（跳过联网抓数，用于快速验证连通性）"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: daily-connect-sync
+  cancel-in-progress: false
+
+jobs:
+  forecast-and-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout hk-connect-predictor
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Restore historical daily bar cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            data/raw/hist
+            data/backtest/hist_5y
+          key: hk-hist-${{ github.run_id }}
+          restore-keys: |
+            hk-hist-
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run 4-season rolling daily forecast (331 / 630 / 930 / 1231)
+        env:
+          PYTHONIOENCODING: utf-8
+          TZ: Asia/Hong_Kong
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ inputs.skip_fetch }}" = "true" ]; then
+            EXTRA_ARGS="--skip-fetch --skip-semi-model"
+          fi
+          python daily_rolling_update.py --out-dir ./web_connect_out --workers 6 $EXTRA_ARGS
+          ls -lh ./web_connect_out
+
+      - name: Upload daily JSON snapshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: connect-snapshots-${{ github.run_number }}
+          path: ./web_connect_out/*.json
+          retention-days: 7
+
+      - name: Sync JSON snapshots atomically to Tencent Cloud
+        env:
+          TENCENT_HOST: ${{ secrets.TENCENT_HOST }}
+          TENCENT_PORT: ${{ secrets.TENCENT_PORT }}
+          TENCENT_USER: ${{ secrets.TENCENT_USER }}
+          TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+          TENCENT_CONNECT_DIR: ${{ secrets.TENCENT_CONNECT_DIR }}
+        run: |
+          if [ -z "$TENCENT_HOST" ] || [ -z "$TENCENT_SSH_KEY" ]; then
+            echo "[INFO] 尚未配置 TENCENT_HOST / TENCENT_SSH_KEY Secrets，跳过推送腾讯云（JSON 已保存在本次 Artifact 中）。"
+            echo "[INFO] 请参考仓库内 SYNC_TENCENT_ACTIONS.md 完成 3 分钟免密配置。"
+            exit 0
+          fi
+
+          SSH_PORT="${TENCENT_PORT:-22}"
+          SSH_USER="${TENCENT_USER:-root}"
+          REMOTE_DIR="${TENCENT_CONNECT_DIR:-/srv/ccass/data/connect}"
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$SSH_PORT" -H "$TENCENT_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+          SSH_OPTS="-i ~/.ssh/deploy_key -p $SSH_PORT -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20"
+          SCP_OPTS="-i ~/.ssh/deploy_key -P $SSH_PORT -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20"
+
+          echo "[SYNC] 准备远端目录并原子替换至 ${SSH_USER}@${TENCENT_HOST}:${REMOTE_DIR}"
+          ssh $SSH_OPTS "${SSH_USER}@${TENCENT_HOST}" "mkdir -p '${REMOTE_DIR}/.staging'"
+          scp $SCP_OPTS ./web_connect_out/*.json "${SSH_USER}@${TENCENT_HOST}:${REMOTE_DIR}/.staging/"
+          ssh $SSH_OPTS "${SSH_USER}@${TENCENT_HOST}" "
+            set -e
+            cd '${REMOTE_DIR}'
+            mv -f .staging/*.json .
+            rmdir .staging
+            if [ \"\$(id -u)\" = \"0\" ]; then chown -R 1000:1000 '${REMOTE_DIR}'; fi
+            ls -lh '${REMOTE_DIR}'
+          "
+          echo "[DONE] 已原子推送至腾讯云，ccass-app 将按 mtime 自动热加载（无需重启容器）。"

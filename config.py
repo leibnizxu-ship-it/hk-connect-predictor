@@ -7,6 +7,7 @@
 - Layer 2：连续概率校准层（动态市值偏离度 + 流动性换手率/补充测试 + 停牌风险 + 边缘基本面微调）
 """
 
+from datetime import date
 from pathlib import Path
 
 # ==================== 路径配置 ====================
@@ -19,29 +20,101 @@ OUTPUT_DIR = DATA_DIR / "output"
 for _d in (DATA_DIR, RAW_DIR, HIST_DIR, OUTPUT_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
-# ==================== 考察期配置 ====================
-# 1231 考察期：2026-01-01 ~ 2026-12-31（对应次年 3 月生效）
-# 630  考察期：2026-07-01 ~ 2027-06-30（对应当年 9 月生效）
-REVIEW_PRESETS = {
-    "2026_1231": {
-        "label": "2026_1231",
-        "start_date": "20260101",
-        "end_date": "20261231",
-        "cutoff_date": "2026-12-31",
-        "expected_announce": "2027年2月中下旬",
-        "expected_effective": "2027年3月上旬",
-    },
-    "2027_0630": {
-        "label": "2027_0630",
-        "start_date": "20260701",
-        "end_date": "20270630",
-        "cutoff_date": "2027-06-30",
-        "expected_announce": "2027年8月中下旬",
-        "expected_effective": "2027年9月上旬",
-    },
-}
+# ==================== 考察期配置（自动滚动支持 2025-2032 全年四季） ====================
+def _build_semi_preset(year: int, mmdd: str) -> dict:
+    if mmdd == "1231":
+        return {
+            "label": f"{year}_1231",
+            "start_date": f"{year}0101",
+            "end_date": f"{year}1231",
+            "cutoff_date": f"{year}-12-31",
+            "expected_announce": f"{year + 1}年2月中下旬",
+            "expected_effective": f"{year + 1}年3月上旬",
+        }
+    return {
+        "label": f"{year}_0630",
+        "start_date": f"{year - 1}0701",
+        "end_date": f"{year}0630",
+        "cutoff_date": f"{year}-06-30",
+        "expected_announce": f"{year}年8月中下旬",
+        "expected_effective": f"{year}年9月上旬",
+    }
 
-DEFAULT_REVIEW = "2026_1231"
+
+REVIEW_PRESETS = {}
+for _y in range(2025, 2033):
+    REVIEW_PRESETS[f"{_y}_0630"] = _build_semi_preset(_y, "0630")
+    REVIEW_PRESETS[f"{_y}_1231"] = _build_semi_preset(_y, "1231")
+
+
+def get_upcoming_reviews(today: date | None = None, count: int = 4) -> list[dict]:
+    """根据当前日期自动滚动返回未来 count 个港股通入通截算日（331 / 630 / 930 / 1231 按时间升序）。"""
+    d = today or date.today()
+    slots = [
+        ("0331", 3, 31, "quarterly_live", 1, 1, 6, "Q1 季度快通"),
+        ("0630", 6, 30, "semi", None, None, 9, "半年大考"),
+        ("0930", 9, 30, "quarterly_live", 7, 1, 12, "Q3 季度快通"),
+        ("1231", 12, 31, "semi", None, None, 3, "半年大考"),
+    ]
+    out = []
+    for y in range(d.year, d.year + 3):
+        for mmdd, m, day, engine, qm, qd, eff_m, kind_cn in slots:
+            cut = date(y, m, day)
+            if cut < d:
+                continue
+            rid = f"{y}_{mmdd}"
+            eff_y = y + 1 if mmdd == "1231" else y
+            eff_short = f"{eff_y}.{eff_m:02d} 生效"
+            if engine == "semi":
+                preset = _build_semi_preset(y, mmdd)
+                start_dt = date(int(preset["start_date"][:4]), int(preset["start_date"][4:6]), int(preset["start_date"][6:8]))
+                fname = f"semi_{rid}.json"
+                expected_eff = preset["expected_effective"]
+            else:
+                start_dt = date(y, qm, qd)
+                fname = f"qtr_{rid}.json"
+                expected_eff = f"{eff_y}年{eff_m}月上旬"
+            window_open = d >= start_dt
+            days_left = (cut - d).days
+            days_to_open = max(0, (start_dt - d).days)
+            if not window_open:
+                status = "upcoming"
+                status_cn = f"未开窗（{start_dt.isoformat()} 开启）"
+            elif days_left <= 30:
+                status = "sprint"
+                status_cn = f"冲刺中（距截算 {days_left} 天）"
+            else:
+                status = "active"
+                status_cn = "实时追踪" if engine == "quarterly_live" else "提前布局"
+            out.append(
+                {
+                    "id": rid,
+                    "file": fname,
+                    "engine": engine,
+                    "kind": kind_cn,
+                    "label": f"{rid} {kind_cn}（{eff_short}）",
+                    "start_date": start_dt.strftime("%Y%m%d"),
+                    "start_iso": start_dt.isoformat(),
+                    "end_date": cut.strftime("%Y%m%d"),
+                    "cutoff_date": cut.isoformat(),
+                    "expected_effective": expected_eff,
+                    "eff_short": eff_short,
+                    "window_open": window_open,
+                    "status": status,
+                    "status_cn": status_cn,
+                    "days_left": days_left,
+                    "days_to_open": days_to_open,
+                }
+            )
+            if len(out) >= count:
+                return out
+    return out
+
+
+DEFAULT_REVIEW = next(
+    (r["id"] for r in get_upcoming_reviews() if r["engine"] == "semi"),
+    "2026_1231",
+)
 
 # ==================== 规则阈值参数（实证研究校准） ====================
 # 恒生综合指数累计市值覆盖率缓冲带

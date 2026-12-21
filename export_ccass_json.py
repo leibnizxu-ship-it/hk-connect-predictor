@@ -10,7 +10,7 @@
 """
 
 import argparse
-from datetime import datetime
+from datetime import date, datetime
 import json
 import math
 import os
@@ -18,7 +18,14 @@ from pathlib import Path
 
 import pandas as pd
 
-from config import DATA_DIR, MODEL_CONFIG, OUTPUT_DIR, QUARTERLY_FAST_ENTRY_CONFIG, RAW_DIR
+from config import (
+    DATA_DIR,
+    MODEL_CONFIG,
+    OUTPUT_DIR,
+    QUARTERLY_FAST_ENTRY_CONFIG,
+    RAW_DIR,
+    get_upcoming_reviews,
+)
 
 DEFAULT_DEMO_OUT = Path(__file__).resolve().parent.parent / "ccass_tracking" / "demo" / "connect"
 MAX_FILE_BYTES = 90 * 1024  # 严格 < 90KB
@@ -366,72 +373,291 @@ def _build_quarterly_payload() -> tuple[dict, dict] | tuple[None, None]:
     return {"meta": meta, "latest_items": latest_items, "periods": periods_10, "stars": star_items}, meta
 
 
-def export_all(out_dir: Path) -> None:
+def _estimate_live_lm_cut_yi(semi_reviews: list[str], fallback_yi: float = 189.96) -> tuple[float, str]:
+    """基于最新全市场半年期 metrics 动态测算恒生综指大中型股（~90% 全市场累计市值 ≈ 95% 综指）参考门槛（亿港元）。"""
+    for rev in semi_reviews:
+        p = RAW_DIR / f"stock_metrics_{rev}.csv"
+        if not p.exists():
+            continue
+        try:
+            df = pd.read_csv(p)
+            col = next((c for c in ("effective_hk_mktcap_hkd", "avg_daily_hk_mktcap_hkd", "avg_mktcap_hkd") if c in df.columns), None)
+            if col is None:
+                continue
+            vals = pd.to_numeric(df[col], errors="coerce").dropna()
+            vals = vals[vals > 0].sort_values(ascending=False).reset_index(drop=True)
+            if len(vals) < 300:
+                continue
+            cum = vals.cumsum() / float(vals.sum())
+            hit = vals[cum >= 0.887]
+            if not hit.empty:
+                cut_yi = round(float(hit.iloc[0]) / 1e8, 2)
+                if 80.0 <= cut_yi <= 450.0:
+                    return cut_yi, f"基于 {rev} 全市场大中型股（~95% HSCI 校准）实时锚定"
+        except Exception:
+            continue
+    return fallback_yi, "沿用最近一期 2026_0930 实测大中型股线"
+
+
+def _build_live_quarterly_payload(
+    rev_cfg: dict,
+    lm_cut_yi: float,
+    lm_cut_src: str,
+    q_backtest: dict,
+    today: date,
+    refresh: bool = False,
+    workers: int = 4,
+) -> tuple[dict, dict]:
+    """为即将到来的 331 / 930 季度快通截算日生成实时预估 JSON（未开窗期展示门槛与开窗倒计时，已开窗期自动打分当季新股）。"""
+    from predict_quarterly_fast_entry import (
+        _load_faf_map,
+        _load_histories,
+        score_quarterly_candidate,
+    )
+
+    rid = rev_cfg["id"]
+    dec_thr = _clean_num(QUARTERLY_FAST_ENTRY_CONFIG["decision_in_prob"], 2, 0.55)
+    dec_thr_pct = int(round(dec_thr * 100))
+    items: list[dict] = []
+
+    if rev_cfg["window_open"]:
+        uni_path = RAW_DIR / "universe.csv"
+        if uni_path.exists():
+            uni = pd.read_csv(uni_path, dtype={"symbol": str})
+            uni["symbol"] = uni["symbol"].astype(str).str.zfill(5)
+            uni["_ld"] = pd.to_datetime(uni.get("list_date"), errors="coerce")
+            q_s = pd.Timestamp(rev_cfg["start_iso"])
+            q_e = pd.Timestamp(rev_cfg["cutoff_date"])
+            cand = uni[(uni["_ld"] >= q_s) & (uni["_ld"] <= q_e)].copy()
+            if "board" in cand.columns:
+                cand = cand[cand["board"].astype(str).str.contains("主板|Main", case=False, na=True)]
+            if "is_main_board" in cand.columns:
+                cand = cand[cand["is_main_board"].apply(_clean_bool)]
+
+            snap_cands = sorted(RAW_DIR.glob("snapshot_*.csv"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if snap_cands and not cand.empty:
+                snap = pd.read_csv(snap_cands[0], dtype={"symbol": str})
+                snap["symbol"] = snap["symbol"].astype(str).str.zfill(5)
+                keep = [c for c in ("symbol", "issued_shares_hk", "mktcap_hkd_now", "name_cn") if c in snap.columns]
+                if keep:
+                    cand = cand.merge(snap[keep].drop_duplicates("symbol"), on="symbol", how="left", suffixes=("", "_snap"))
+                    if "issued_shares_hk_snap" in cand.columns:
+                        cand["issued_shares_hk"] = cand["issued_shares_hk"].fillna(cand["issued_shares_hk_snap"])
+                    if "name_cn_snap" in cand.columns:
+                        cand["name_cn"] = cand["name_cn"].fillna(cand["name_cn_snap"])
+
+            if not cand.empty:
+                syms = cand["symbol"].tolist()
+                hist_map = _load_histories(syms, workers=workers, refresh=refresh)
+                faf_map = _load_faf_map()
+                mkt_dt = pd.Timestamp(min(today, date.fromisoformat(rev_cfg["cutoff_date"])))
+                for _, row in cand.iterrows():
+                    sym = row["symbol"]
+                    r_in = row.copy()
+                    r_in["quarter_start"] = rev_cfg["start_date"]
+                    r_in["quarter_end"] = rev_cfg["end_date"]
+                    r_in["large_mid_cutoff_yi"] = lm_cut_yi
+                    faf_val = faf_map.get(sym, 0.25)
+                    res = score_quarterly_candidate(r_in, hist_map.get(sym), faf_val, mkt_dt)
+                    tags = []
+                    if _clean_bool(row.get("is_wvr")): tags.append("WVR")
+                    if _clean_bool(row.get("is_ah")): tags.append("A+H")
+                    if _clean_bool(row.get("is_18a_18c")): tags.append("18A/18C")
+                    p_pct = round(_clean_num(res.get("pred_prob"), 4, 0.0) * 100.0, 1)
+                    mkt = _clean_num(res.get("avg_mktcap_yi"), 2, 0.0)
+                    faf_used = _clean_num(res.get("faf_used"), 2, faf_val)
+                    v_t = _clean_str(res.get("velocity_type"), "")
+                    items.append(
+                        {
+                            "review": rid,
+                            "eff": rev_cfg["expected_effective"],
+                            "code": sym,
+                            "name": _clean_str(row.get("name_cn"), sym),
+                            "ld": _clean_str(row.get("list_date"), ""),
+                            "in_p": p_pct,
+                            "cat": _clean_str(res.get("pred_category"), ""),
+                            "mkt": mkt,
+                            "cut": lm_cut_yi,
+                            "faf": faf_used,
+                            "vel_ok": _clean_bool(res.get("velocity_pass")),
+                            "vel_t": v_t,
+                            "tags": tags,
+                            "dims": {
+                                "mkt": f"上市至今均市值{mkt:.1f}亿 / 大中型股参考线{lm_cut_yi:.1f}亿",
+                                "liq": f"{v_t} (FAF={int(round(faf_used*100))}%)",
+                                "comp": "、".join(tags) if tags else "常规主板新股",
+                                "susp": f"零成交占比{round(_clean_num(res.get('zero_vol_ratio'),3,0.0)*100,1)}%",
+                                "fund": "季度快通仅看大中型股市值+流动性",
+                            },
+                            "reason": _clean_str(res.get("pred_reason"), ""),
+                        }
+                    )
+                items.sort(key=lambda x: (-x["in_p"], -x["mkt"]))
+
+    qual_n = sum(1 for x in items if x["in_p"] >= dec_thr_pct)
+    meta = {
+        "review": rid,
+        "engine": "quarterly_live",
+        "label": rev_cfg["label"],
+        "kind": rev_cfg["kind"],
+        "window_start": rev_cfg["start_iso"],
+        "cutoff": rev_cfg["cutoff_date"],
+        "effective": rev_cfg["expected_effective"],
+        "window_open": rev_cfg["window_open"],
+        "status": rev_cfg["status"],
+        "status_cn": rev_cfg["status_cn"],
+        "days_left": rev_cfg["days_left"],
+        "days_to_open": rev_cfg["days_to_open"],
+        "lm_cut_yi": lm_cut_yi,
+        "lm_cut_src": lm_cut_src,
+        "decision_thr_pct": dec_thr_pct,
+        "updated_date": today.isoformat(),
+        "counts": {
+            "total_n": len(items),
+            "qual_n": qual_n,
+            "watch_n": sum(1 for x in items if 25.0 <= x["in_p"] < dec_thr_pct),
+        },
+        "backtest": q_backtest,
+    }
+    return {"meta": meta, "items": items}, meta
+
+
+def export_all(
+    out_dir: Path,
+    today: date | None = None,
+    refresh_qtr: bool = False,
+    workers: int = 4,
+) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
+    cur_day = today or date.today()
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    upcoming = get_upcoming_reviews(cur_day, count=4)
     reviews_index = []
 
-    for rev in ("2026_1231", "2027_0630"):
-        payload, meta = _build_semi_payload(rev)
-        if payload is None:
-            continue
-        p = out_dir / f"semi_{rev}.json"
-        # 搜索索引排序：全部可行动标的置顶(永不被裁)，其次现行港股通，最后按市值降序
-        act_codes = {x["code"] for x in payload["items"]}
-        payload["search_index"].sort(key=lambda x: (0 if x[0] in act_codes else 1, -x[2], -x[4]))
-        nbytes = _atomic_write_json(p, payload)
-        # 硬性体积护栏：单文件必须 < 90KB；超限时仅从尾部(非可行动、低市值)裁减至 <= 86KB，绝不裁可行动标的
-        target_cap = 86 * 1024
-        floor_n = sum(1 for x in payload["search_index"] if x[0] in act_codes)
-        if nbytes >= MAX_FILE_BYTES and payload["search_index"]:
-            while nbytes >= target_cap and len(payload["search_index"]) > floor_n:
-                new_len = max(floor_n, int(len(payload["search_index"]) * 0.9))
-                payload["search_index"] = payload["search_index"][:new_len]
-                payload["meta"]["search_total"] = len(payload["search_index"])
-                nbytes = _atomic_write_json(p, payload)
-        assert nbytes < MAX_FILE_BYTES, f"{p.name} 体积超限: {nbytes} bytes >= {MAX_FILE_BYTES}"
-        print(f"[OK] {p.name}: {nbytes/1024:.1f} KB (items={len(payload['items'])}, search={len(payload['search_index'])})")
-        reviews_index.append(
-            {
-                "id": rev,
-                "file": p.name,
-                "engine": "semi",
-                "label": meta["label"],
-                "in_cut_yi": meta["in_cut_yi"],
-                "out_cut_yi": meta["out_cut_yi"],
-                "counts": meta["counts"],
-            }
-        )
+    q_hist_payload, q_hist_meta = _build_quarterly_payload()
+    q_bt_default = (
+        q_hist_meta["backtest"]
+        if q_hist_meta is not None
+        else {"acc": 96.12, "prec": 73.08, "rec": 95.0, "f1": 0.8261, "brier": 0.0369, "ece": 6.53, "auc": 0.9859, "recent_5p_acc": 100.0}
+    )
 
-    q_payload, q_meta = _build_quarterly_payload()
-    if q_payload is not None:
+    semi_ids = [r["id"] for r in upcoming if r["engine"] == "semi"]
+    live_lm_cut_yi, live_lm_cut_src = _estimate_live_lm_cut_yi(
+        semi_ids,
+        fallback_yi=q_hist_meta["lm_cut_yi"] if q_hist_meta else 189.96,
+    )
+
+    for rev_cfg in upcoming:
+        rid = rev_cfg["id"]
+        if rev_cfg["engine"] == "semi":
+            payload, meta = _build_semi_payload(rid)
+            if payload is None:
+                continue
+            meta["label"] = rev_cfg["label"]
+            meta["cutoff"] = rev_cfg["cutoff_date"]
+            meta["status"] = rev_cfg["status"]
+            meta["status_cn"] = rev_cfg["status_cn"]
+            meta["days_left"] = rev_cfg["days_left"]
+            meta["updated_date"] = cur_day.isoformat()
+            p = out_dir / rev_cfg["file"]
+            act_codes = {x["code"] for x in payload["items"]}
+            payload["search_index"].sort(key=lambda x: (0 if x[0] in act_codes else 1, -x[2], -x[4]))
+            nbytes = _atomic_write_json(p, payload)
+            target_cap = 86 * 1024
+            floor_n = sum(1 for x in payload["search_index"] if x[0] in act_codes)
+            if nbytes >= MAX_FILE_BYTES and payload["search_index"]:
+                while nbytes >= target_cap and len(payload["search_index"]) > floor_n:
+                    new_len = max(floor_n, int(len(payload["search_index"]) * 0.9))
+                    payload["search_index"] = payload["search_index"][:new_len]
+                    payload["meta"]["search_total"] = len(payload["search_index"])
+                    nbytes = _atomic_write_json(p, payload)
+            assert nbytes < MAX_FILE_BYTES, f"{p.name} 体积超限: {nbytes} bytes >= {MAX_FILE_BYTES}"
+            print(f"[OK] {p.name}: {nbytes/1024:.1f} KB (items={len(payload['items'])}, search={len(payload['search_index'])})")
+            reviews_index.append(
+                {
+                    "id": rid,
+                    "file": p.name,
+                    "engine": "semi",
+                    "label": rev_cfg["label"],
+                    "cutoff": rev_cfg["cutoff_date"],
+                    "effective": rev_cfg["expected_effective"],
+                    "status": rev_cfg["status"],
+                    "status_cn": rev_cfg["status_cn"],
+                    "window_open": True,
+                    "days_left": rev_cfg["days_left"],
+                    "in_cut_yi": meta["in_cut_yi"],
+                    "out_cut_yi": meta["out_cut_yi"],
+                    "counts": meta["counts"],
+                }
+            )
+        else:
+            ql_payload, ql_meta = _build_live_quarterly_payload(
+                rev_cfg,
+                lm_cut_yi=live_lm_cut_yi,
+                lm_cut_src=live_lm_cut_src,
+                q_backtest=q_bt_default,
+                today=cur_day,
+                refresh=refresh_qtr,
+                workers=workers,
+            )
+            p = out_dir / rev_cfg["file"]
+            nbytes = _atomic_write_json(p, ql_payload)
+            assert nbytes < MAX_FILE_BYTES, f"{p.name} 体积超限: {nbytes} bytes >= {MAX_FILE_BYTES}"
+            print(f"[OK] {p.name}: {nbytes/1024:.1f} KB (window_open={ql_meta['window_open']}, items={len(ql_payload['items'])}, lm_cut={live_lm_cut_yi}亿)")
+            reviews_index.append(
+                {
+                    "id": rid,
+                    "file": p.name,
+                    "engine": "quarterly_live",
+                    "label": rev_cfg["label"],
+                    "cutoff": rev_cfg["cutoff_date"],
+                    "effective": rev_cfg["expected_effective"],
+                    "status": rev_cfg["status"],
+                    "status_cn": rev_cfg["status_cn"],
+                    "window_open": rev_cfg["window_open"],
+                    "days_left": rev_cfg["days_left"],
+                    "lm_cut_yi": live_lm_cut_yi,
+                    "counts": ql_meta["counts"],
+                }
+            )
+
+    if q_hist_payload is not None:
         qp = out_dir / "quarterly_latest.json"
-        qnbytes = _atomic_write_json(qp, q_payload)
+        qnbytes = _atomic_write_json(qp, q_hist_payload)
         assert qnbytes < MAX_FILE_BYTES, f"{qp.name} 体积超限: {qnbytes} bytes >= {MAX_FILE_BYTES}"
-        print(f"[OK] {qp.name}: {qnbytes/1024:.1f} KB (latest={len(q_payload['latest_items'])}, stars={len(q_payload['stars'])})")
+        print(f"[OK] {qp.name}: {qnbytes/1024:.1f} KB (latest={len(q_hist_payload['latest_items'])}, stars={len(q_hist_payload['stars'])})")
         reviews_index.append(
             {
                 "id": "quarterly",
                 "file": qp.name,
                 "engine": "quarterly",
-                "label": q_meta["label"],
-                "lm_cut_yi": q_meta["lm_cut_yi"],
-                "counts": q_meta["counts"],
+                "label": "历史 5 年 10 期季度快通战绩（331 / 930 回测）",
+                "status": "history",
+                "status_cn": "历史战绩",
+                "window_open": True,
+                "lm_cut_yi": q_hist_meta["lm_cut_yi"],
+                "counts": q_hist_meta["counts"],
             }
         )
 
     bt2y = _load_2y_backtest_metrics()
+    default_rev = next((r["id"] for r in reviews_index if r.get("window_open") and r["engine"] != "quarterly"), None)
+    if not default_rev and reviews_index:
+        default_rev = reviews_index[0]["id"]
+
     index_payload = {
         "generated_at": generated_at,
-        "default_review": "2026_1231",
+        "updated_date": cur_day.isoformat(),
+        "default_review": default_rev or "2026_1231",
+        "rolling_4_dates": [r["id"] for r in upcoming],
         "reviews": reviews_index,
         "summary_kpis": {
             "semi_in_acc": bt2y["in_acc"],
             "semi_all_acc": bt2y["all_acc"],
             "semi_ece": bt2y["ece"],
             "semi_brier": bt2y["brier"],
-            "quarterly_acc": 96.1 if q_meta is None else q_meta["backtest"]["acc"],
-            "quarterly_auc": 0.9816 if q_meta is None else q_meta["backtest"]["auc"],
+            "quarterly_acc": q_bt_default["acc"],
+            "quarterly_auc": q_bt_default["auc"],
             "quarterly_latest_hit": 100.0,
         },
     }
@@ -442,7 +668,9 @@ def export_all(out_dir: Path) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="原子导出港股通预测 JSON 供 ccass-tracker 读取")
+    parser = argparse.ArgumentParser(description="原子导出全年四季滚动港股通预测 JSON 供 ccass-tracker 读取")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_DEMO_OUT, help="输出目录（默认 ccass_tracking/demo/connect）")
+    parser.add_argument("--refresh-qtr", action="store_true", help="强制刷新当季新股日线")
+    parser.add_argument("--workers", type=int, default=4, help="并发线程数")
     args = parser.parse_args()
-    export_all(args.out_dir)
+    export_all(args.out_dir, refresh_qtr=args.refresh_qtr, workers=args.workers)
