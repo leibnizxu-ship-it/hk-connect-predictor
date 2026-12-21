@@ -1,0 +1,29 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+~$*.xlsx
+~$*.docx
+
+# Large daily kline caches (auto-fetched on demand by scripts)
+data/raw/hist/
+data/backtest/hist_5y/
+data/backtest/hist_2y/
+data/backtest/hist_cache/
+
+# Intermediate HTML & chart PNG caches
+data/output/*.html
+data/output/report_charts*/
+
+# Legacy / timestamped backup Excels
+data/output/港股通模型五年回测误差报告.xlsx
+data/output/*_20261218_*.xlsx
+
+# Archives
+*.zip
