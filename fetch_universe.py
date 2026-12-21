@@ -159,16 +159,20 @@ def fetch_sfc_high_concentration() -> pd.DataFrame:
     return df
 
 
-def _fetch_a_share_st_names() -> tuple[set[str], set[str]]:
+def _fetch_a_share_st_names(timeout_sec: int = 15) -> tuple[set[str], set[str]]:
     """
     获取当前 A 股被实施 ST/*ST/退市整理 的股票简称基础词集合，以及正常非 ST A 股简称集合。
-    优先使用交易所官方 A 股代码表（ak.stock_info_a_code_name，无限流风险），
-    失败时尝试 ak.stock_zh_a_st_em()；若全部异常返回空集合，安全兜底不阻塞主流程。
+    使用交易所官方 A 股代码表（ak.stock_info_a_code_name，带硬超时防挂起）；
+    若超时或异常则安全返回空集合并由上层复用本地历史 is_ah_st，绝不阻塞主流程。
     """
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+
     st_bases: set[str] = set()
     normal_names: set[str] = set()
+    ex = ThreadPoolExecutor(max_workers=1)
     try:
-        a_all = ak.stock_info_a_code_name()
+        fut = ex.submit(ak.stock_info_a_code_name)
+        a_all = fut.result(timeout=timeout_sec)
         if a_all is not None and not a_all.empty and "name" in a_all.columns:
             for raw_name in a_all["name"].dropna().astype(str):
                 nm = raw_name.strip().replace(" ", "")
@@ -181,21 +185,12 @@ def _fetch_a_share_st_names() -> tuple[set[str], set[str]]:
                     if len(nm) >= 2:
                         normal_names.add(nm)
             return st_bases, normal_names
+    except FuturesTimeout:
+        print(f"    -> [提示] A 股代码表超过 {timeout_sec}s 未响应，自动跳过在线 ST 扫描并复用本地缓存。")
     except Exception as exc:
-        print(f"    -> [提示] ak.stock_info_a_code_name 获取失败（{str(exc)[:60]}），尝试备用 ST 接口...")
-
-    try:
-        st_df = ak.stock_zh_a_st_em()
-        if st_df is not None and not st_df.empty:
-            name_col = "名称" if "名称" in st_df.columns else st_df.columns[2]
-            for raw_name in st_df[name_col].dropna().astype(str):
-                nm = raw_name.strip().replace(" ", "")
-                base = re.sub(r"^\*?ST", "", nm, flags=re.IGNORECASE)
-                base = re.sub(r"(?:退市|退)$", "", base).strip()
-                if len(base) >= 2:
-                    st_bases.add(base)
-    except Exception as exc:
-        print(f"    -> [提示] A 股 ST 名单获取异常，is_ah_st 安全兜底为 False：{str(exc)[:80]}")
+        print(f"    -> [提示] A 股代码表获取异常（{str(exc)[:60]}），复用本地缓存。")
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
     return st_bases, normal_names
 
@@ -231,9 +226,23 @@ def fetch_ah_list() -> pd.DataFrame:
     out["is_ah"] = True
 
     st_bases, normal_a_names = _fetch_a_share_st_names()
-    out["is_ah_st"] = out["name_cn_ah"].apply(
-        lambda x: _match_ah_is_st(x, st_bases, normal_a_names)
-    )
+    if st_bases:
+        out["is_ah_st"] = out["name_cn_ah"].apply(
+            lambda x: _match_ah_is_st(x, st_bases, normal_a_names)
+        )
+    else:
+        # 超时兜底：复用本地 ah_list.csv 中已有的 is_ah_st 标记
+        old_st_syms: set[str] = set()
+        old_ah_path = RAW_DIR / "ah_list.csv"
+        if old_ah_path.exists():
+            try:
+                old_ah = pd.read_csv(old_ah_path, dtype={"symbol": str})
+                old_ah["symbol"] = old_ah["symbol"].str.zfill(5)
+                if "is_ah_st" in old_ah.columns:
+                    old_st_syms = set(old_ah.loc[old_ah["is_ah_st"] == True, "symbol"])
+            except Exception:
+                pass
+        out["is_ah_st"] = out["symbol"].isin(old_st_syms)
 
     out.to_csv(RAW_DIR / "ah_list.csv", index=False, encoding="utf-8-sig")
     st_hits = out[out["is_ah_st"]]

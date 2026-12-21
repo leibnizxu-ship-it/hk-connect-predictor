@@ -63,17 +63,20 @@
 # 1. 安装依赖（首次运行）
 pip install -r requirements.txt
 
-# 2. 刷新 630/1231 全市场预测（每 50 只自动断点续传）
-python run_pipeline.py --review 2026_1231
-python run_pipeline.py --review 2027_0630
+# 2. 询问个股实时概率（自动抓取今日最新行情、真实FAF与合规名单，秒级出结果）
+python query_latest.py --review 2026_1231 --symbols 03752 01913 06810
 
-# 3. 仅改 config.py 参数后快速离线重算（2–3 秒）
+# 3. 刷新 630/1231 全市场最新预测（非今日缓存自动重抓，每 50 只断点续传）
+python query_latest.py --review 2026_1231
+python query_latest.py --review 2027_0630
+
+# 4. 仅改 config.py 参数后快速离线重算（2–3 秒）
 python predict_connect.py --review 2026_1231
 
-# 4. 运行 331/930 季度快速纳入模型与 10 期回测
-python predict_quarterly_fast_entry.py
+# 5. 运行 331/930 季度快速纳入模型与 10 期回测
+python query_latest.py --mode quarterly
 
-# 5. 一键重新生成三份 PDF 汇报（自动输出到上级目录）
+# 6. 一键重新生成三份 PDF 汇报（自动输出到上级目录）
 python generate_simple_pdf.py
 python generate_inclusion_detail_pdf.py
 python generate_quarterly_brief_pdf.py

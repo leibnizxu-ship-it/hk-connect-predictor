@@ -1,6 +1,9 @@
 # AI Agent / Harness Execution Guide（港股通全年四季 331/630/930/1231 预测模型）
 
-When a user hands you this ZIP archive and asks to update forecasts, evaluate specific HK stocks, run 630/1231 or 331/930 predictions, check backtest accuracy, or regenerate PDF reports, follow these exact steps automatically without asking the user to run manual terminal commands.
+When a user hands you this repository or ZIP archive and asks to update forecasts, evaluate specific HK stocks, run 630/1231 or 331/930 predictions, check backtest accuracy, or regenerate PDF reports, follow these exact steps automatically without asking the user to run manual terminal commands.
+
+> **DEFAULT LIVE-DATA POLICY（询问即自动抓取最新数据）**：
+> Whenever the user asks for a stock's probability, latest candidate list, or refreshed report, **ALWAYS run `query_latest.py`** (or `run_pipeline.py`) so the system automatically fetches today's latest HKEX/SZSE/SFC/A+H lists, Sina daily OHLCV up to today, and Eastmoney F10 real FAF & financials — **unless** the user explicitly asks for offline/cached mode (`--use-cache`).
 
 ## 1. Environment Setup
 - Requires Python 3.10+.
@@ -23,16 +26,16 @@ When a user hands you this ZIP archive and asks to update forecasts, evaluate sp
    - **Verified decision threshold**: `decision_in_prob = 0.55`. (5-year 10-period accuracy: **96.12%**, Recall **95.0%**; recent 5 periods **100% / 123 of 123**).
 
 ## 3. Standard Commands (Run inside `hk_connect_predictor/`)
-- **630 / 1231 Full-Market Live Scan (auto checkpoint resume every 50 stocks)**:
-  - `python run_pipeline.py --review 2026_1231`
-  - `python run_pipeline.py --review 2027_0630`
-- **Fast Single-Stock / Basket Check (seconds)**:
-  - `python run_pipeline.py --skip-universe --review 2026_1231 --symbols 03752 01913 06810`
-- **Offline Re-scoring After Editing `config.py` (2–3 seconds)**:
+- **RECOMMENDED — Live Query on Specific HK Stocks (auto-fetches today's latest data, seconds)**:
+  - `python query_latest.py --review 2026_1231 --symbols 03752 01913 06810`
+- **630 / 1231 Full-Market Live Scan (auto-fetches if local cache is not from today; checkpoint resume every 50 stocks)**:
+  - `python query_latest.py --review 2026_1231` (or `python run_pipeline.py --review 2026_1231`)
+  - `python query_latest.py --review 2027_0630`
+- **Offline Re-scoring After Editing `config.py` (2–3 seconds, explicit cached mode)**:
   - `python predict_connect.py --review 2026_1231`
   - `python predict_connect.py --review 2027_0630`
 - **331 / 930 Quarterly Fast-Entry Model & 10-Period Backtest**:
-  - `python predict_quarterly_fast_entry.py`
+  - `python query_latest.py --mode quarterly` (or `python predict_quarterly_fast_entry.py`)
 - **630 / 1231 Backtests**:
   - 2-year real-FAF & anti-suspension backtest: `python backtest_2y_real_faf.py`
   - 5-year 10-period backtest: `python backtest_5y.py`

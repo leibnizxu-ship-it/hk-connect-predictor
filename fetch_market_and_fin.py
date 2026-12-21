@@ -210,6 +210,15 @@ def fetch_profile_and_snapshot_one(symbol: str) -> dict:
     return row
 
 
+def _is_fresh_today(path: Path) -> bool:
+    """判断本地缓存文件是否为今天生成（避免跨日复用陈旧行情/快照）。"""
+    if not path.exists() or path.stat().st_size == 0:
+        return False
+    mtime = time.localtime(path.stat().st_mtime)
+    now = time.localtime()
+    return (mtime.tm_year, mtime.tm_mon, mtime.tm_mday) == (now.tm_year, now.tm_mon, now.tm_mday)
+
+
 def fetch_hist_and_growth_one(
     symbol: str,
     hk_shares: float,
@@ -217,14 +226,15 @@ def fetch_hist_and_growth_one(
     end_date: str,
     review_label: str,
     estimated_faf: float = 1.0,
+    force_refresh: bool = False,
 ) -> dict:
     """抓取单只股票在考察期内的日线行情（计算日均港股市值、月换手率达标月数、停牌统计）及最新财报同比增速。"""
     row = {"symbol": symbol, "hist_ok": False, "growth_ok": False}
 
-    # 1. 日线行情（支持单股本地缓存）
+    # 1. 日线行情（默认仅复用当日缓存；force_refresh=True 或非当日缓存则自动重拉最新日线）
     cache_path = HIST_DIR / f"{review_label}_{symbol}.csv"
     df_hist = None
-    if cache_path.exists():
+    if (not force_refresh) and _is_fresh_today(cache_path):
         try:
             df_hist = pd.read_csv(cache_path)
         except Exception:
@@ -367,6 +377,7 @@ def run_fetch(
     full_hist: bool = False,
     workers: int = MAX_WORKERS,
     symbols: list[str] | None = None,
+    refresh: bool = False,
 ) -> pd.DataFrame:
     """执行两阶段断点续传抓取并合并输出 stock_metrics_<review>.csv。"""
     cfg = REVIEW_PRESETS[review_key]
@@ -391,7 +402,8 @@ def run_fetch(
     snap_cache_path = RAW_DIR / f"snapshot_{cfg['label']}.csv"
     if snap_cache_path.exists():
         snap_df = pd.read_csv(snap_cache_path, dtype={"symbol": str})
-        done_snap = set(snap_df.loc[snap_df["fin_snap_ok"] == True, "symbol"])
+        snap_df["symbol"] = snap_df["symbol"].str.zfill(5)
+        done_snap = set() if refresh else set(snap_df.loc[snap_df["fin_snap_ok"] == True, "symbol"])
     else:
         snap_df = pd.DataFrame()
         done_snap = set()
@@ -435,7 +447,8 @@ def run_fetch(
     metrics_cache_path = RAW_DIR / f"hist_metrics_{cfg['label']}.csv"
     if metrics_cache_path.exists():
         m_df = pd.read_csv(metrics_cache_path, dtype={"symbol": str})
-        done_hist = set(m_df.loc[m_df["hist_ok"] == True, "symbol"])
+        m_df["symbol"] = m_df["symbol"].str.zfill(5)
+        done_hist = set() if refresh else set(m_df.loc[m_df["hist_ok"] == True, "symbol"])
     else:
         m_df = pd.DataFrame()
         done_hist = set()
@@ -453,6 +466,7 @@ def run_fetch(
                     cfg["end_date"],
                     cfg["label"],
                     _safe_float(row.get("estimated_faf")) if pd.notna(row.get("estimated_faf")) else 1.0,
+                    refresh,
                 ): row["symbol"]
                 for _, row in todo_hist.iterrows()
             }
@@ -474,6 +488,17 @@ def run_fetch(
         final_df["spot_hk_mktcap_hkd"]
     )
     out_path = RAW_DIR / f"stock_metrics_{cfg['label']}.csv"
+    # 若仅为指定 symbols 刷新，将其增量合并回全市场大表，避免破坏全市场 94%/96% 动态门槛分母
+    if symbols and out_path.exists():
+        old_full = pd.read_csv(out_path, dtype={"symbol": str})
+        old_full["symbol"] = old_full["symbol"].str.zfill(5)
+        updated_syms = set(final_df["symbol"])
+        combined = pd.concat([old_full[~old_full["symbol"].isin(updated_syms)], final_df], ignore_index=True)
+        combined = combined.sort_values("symbol").reset_index(drop=True)
+        combined.to_csv(out_path, index=False, encoding="utf-8-sig")
+        print(f"[完成] 已增量刷新 {len(updated_syms)} 只股票并合并回全市场指标表：{out_path}（总计 {len(combined)} 只）")
+        return combined
+
     final_df.to_csv(out_path, index=False, encoding="utf-8-sig")
     print(f"[完成] 合并指标表已保存至：{out_path}（共 {len(final_df)} 只）")
     return final_df
@@ -486,6 +511,7 @@ if __name__ == "__main__":
     parser.add_argument("--full-hist", action="store_true", help="对全市场所有主板股拉取日线（不跳过微盘股）")
     parser.add_argument("--workers", type=int, default=MAX_WORKERS, help="并发线程数（建议 3~5）")
     parser.add_argument("--symbols", nargs="+", default=None, help="指定股票代码列表，如 00700 09988")
+    parser.add_argument("--refresh", action="store_true", help="忽略本地缓存，强制抓取最新行情、股本、FAF与财报")
     args = parser.parse_args()
 
     run_fetch(
@@ -494,4 +520,5 @@ if __name__ == "__main__":
         full_hist=args.full_hist,
         workers=args.workers,
         symbols=args.symbols,
+        refresh=args.refresh,
     )
