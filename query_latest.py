@@ -105,13 +105,14 @@ def main():
     parser.add_argument("--workers", type=int, default=MAX_WORKERS, help="抓取并发数")
     parser.add_argument("--force", action="store_true", help="强制忽略当日缓存，重新抓取全套最新数据")
     parser.add_argument("--use-cache", action="store_true", help="明确使用本地缓存（离线模式）")
+    parser.add_argument("--sync-web", action="store_true", help="刷新完成后自动联动 export_ccass_json.py，同步 ccass-tracker /connect 页面 JSON 快照")
     args = parser.parse_args()
 
     if args.mode == "quarterly":
         from predict_quarterly_fast_entry import run_quarterly_backtest
 
         print("=== 运行 331 / 930 季度快速纳入模型 ===")
-        run_quarterly_backtest()
+        run_quarterly_backtest(workers=max(args.workers, 4), refresh=args.force)
     else:
         query_semi_annual(
             review_key=args.review,
@@ -120,6 +121,12 @@ def main():
             force_all=args.force,
             use_cache=args.use_cache,
         )
+
+    if args.sync_web:
+        from export_ccass_json import DEFAULT_DEMO_OUT, export_all
+
+        print("=== 联动导出 ccass-tracker /connect JSON 快照 ===")
+        export_all(DEFAULT_DEMO_OUT)
 
 
 if __name__ == "__main__":

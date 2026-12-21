@@ -60,10 +60,10 @@ OUT_XLSX = OUTPUT_DIR / "港股通331与930季度快速纳入回测与阈值优�
 
 # ==================== 数据加载与增量补全 ====================
 
-def _fetch_hist_sina_cached(symbol: str) -> tuple[str, bool]:
-    """拉取单只港股历史日线并缓存至 data/backtest/hist_5y/{symbol}.csv。"""
+def _fetch_hist_sina_cached(symbol: str, refresh: bool = False) -> tuple[str, bool]:
+    """拉取单只港股历史日线并缓存至 data/backtest/hist_5y/{symbol}.csv（refresh=True 时强制重拉最新日线）。"""
     cache_p = HIST_5Y_DIR / f"{symbol}.csv"
-    if cache_p.exists() and cache_p.stat().st_size > 100:
+    if (not refresh) and cache_p.exists() and cache_p.stat().st_size > 100:
         return symbol, True
     # 若本地 raw/hist 有 2026_1231 日线且覆盖上市首日也可先查，否则拉新浪完整日线
     for attempt in range(1, 4):
@@ -93,19 +93,19 @@ def _fetch_hist_sina_cached(symbol: str) -> tuple[str, bool]:
     return symbol, False
 
 
-def _load_histories(symbols: list[str], workers: int = 8) -> dict[str, pd.DataFrame]:
-    """并发补全并加载所有候选新股的日线数据。"""
+def _load_histories(symbols: list[str], workers: int = 8, refresh: bool = False) -> dict[str, pd.DataFrame]:
+    """并发补全并加载所有候选新股的日线数据（refresh=True 时对全部候选强制重拉最新日线，用于季度末实盘）。"""
     need_fetch = []
     for s in symbols:
         p5 = HIST_5Y_DIR / f"{s}.csv"
-        if not (p5.exists() and p5.stat().st_size > 100):
+        if refresh or not (p5.exists() and p5.stat().st_size > 100):
             need_fetch.append(s)
 
     if need_fetch:
-        print(f"=== 补拉 {len(need_fetch)} 只季度候选新股历史日线（新浪接口）===")
+        print(f"=== 补拉 {len(need_fetch)} 只季度候选新股历史日线（新浪接口{'，强制刷新' if refresh else ''}）===")
         ok = 0
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = {ex.submit(_fetch_hist_sina_cached, s): s for s in need_fetch}
+            futs = {ex.submit(_fetch_hist_sina_cached, s, refresh): s for s in need_fetch}
             for fut in as_completed(futs):
                 _, flag = fut.result()
                 if flag:
@@ -391,16 +391,20 @@ def _eval_at_threshold(y_true: np.ndarray, y_prob: np.ndarray, thr: float) -> di
     }
 
 
-def run_quarterly_backtest(workers: int = 8) -> pd.DataFrame:
+def run_quarterly_backtest(workers: int = 8, refresh: bool = False) -> pd.DataFrame:
     if not Q_CAND_CSV.exists() or not Q_TRUTH_CSV.exists():
         raise FileNotFoundError("缺少 quarterly_candidates.csv 或 quarterly_truth.csv")
+    if Q_CAND_CSV.exists():
+        age_days = (time.time() - Q_CAND_CSV.stat().st_mtime) / 86400.0
+        if age_days > 14:
+            print(f"[提示] quarterly_candidates.csv 已 {age_days:.0f} 天未更新，如需纳入当季最新新股请重新整理候选池后再运行")
 
     cand = pd.read_csv(Q_CAND_CSV, dtype={"symbol": str, "quarter_start": str, "quarter_end": str})
     cand["symbol"] = cand["symbol"].astype(str).str.zfill(5)
 
     uniq_syms = sorted(cand["symbol"].unique().tolist())
     # 确保 00001 在内以校准每期市场最后交易日
-    hist_map = _load_histories(sorted(set(uniq_syms) | {"00001"}), workers=workers)
+    hist_map = _load_histories(sorted(set(uniq_syms) | {"00001"}), workers=workers, refresh=refresh)
     faf_map = _load_faf_map()
 
     # 仅对缺失真实 FAF 且市值较大的潜在候选做少量增量抓取（避免无效网络请求）
@@ -569,5 +573,6 @@ def run_quarterly_backtest(workers: int = 8) -> pd.DataFrame:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="港股通 331/930 季度快速纳入预测模型与 10 期回测")
     parser.add_argument("--workers", type=int, default=8, help="并发拉取线程数")
+    parser.add_argument("--refresh", action="store_true", help="强制重拉全部候选新股最新日线（季度末实盘使用）")
     args = parser.parse_args()
-    run_quarterly_backtest(workers=args.workers)
+    run_quarterly_backtest(workers=args.workers, refresh=args.refresh)
