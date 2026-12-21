@@ -162,36 +162,43 @@ def fetch_sfc_high_concentration() -> pd.DataFrame:
 def _fetch_a_share_st_names(timeout_sec: int = 15) -> tuple[set[str], set[str]]:
     """
     获取当前 A 股被实施 ST/*ST/退市整理 的股票简称基础词集合，以及正常非 ST A 股简称集合。
-    使用交易所官方 A 股代码表（ak.stock_info_a_code_name，带硬超时防挂起）；
+    使用交易所官方 A 股代码表（ak.stock_info_a_code_name，守护线程硬超时防挂起与进程退出阻塞）；
     若超时或异常则安全返回空集合并由上层复用本地历史 is_ah_st，绝不阻塞主流程。
     """
-    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+    import threading
 
     st_bases: set[str] = set()
     normal_names: set[str] = set()
-    ex = ThreadPoolExecutor(max_workers=1)
-    try:
-        fut = ex.submit(ak.stock_info_a_code_name)
-        a_all = fut.result(timeout=timeout_sec)
-        if a_all is not None and not a_all.empty and "name" in a_all.columns:
-            for raw_name in a_all["name"].dropna().astype(str):
-                nm = raw_name.strip().replace(" ", "")
-                if re.search(r"ST|退市|退$", nm, re.IGNORECASE):
-                    base = re.sub(r"^\*?ST", "", nm, flags=re.IGNORECASE)
-                    base = re.sub(r"(?:退市|退)$", "", base).strip()
-                    if len(base) >= 2:
-                        st_bases.add(base)
-                else:
-                    if len(nm) >= 2:
-                        normal_names.add(nm)
-            return st_bases, normal_names
-    except FuturesTimeout:
-        print(f"    -> [提示] A 股代码表超过 {timeout_sec}s 未响应，自动跳过在线 ST 扫描并复用本地缓存。")
-    except Exception as exc:
-        print(f"    -> [提示] A 股代码表获取异常（{str(exc)[:60]}），复用本地缓存。")
-    finally:
-        ex.shutdown(wait=False, cancel_futures=True)
+    box: dict = {"df": None, "err": None}
 
+    def _worker():
+        try:
+            box["df"] = ak.stock_info_a_code_name()
+        except Exception as exc:
+            box["err"] = exc
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=timeout_sec)
+    if t.is_alive():
+        print(f"    -> [提示] A 股代码表超过 {timeout_sec}s 未响应，自动跳过在线 ST 扫描并复用本地缓存。")
+        return st_bases, normal_names
+    if box["err"] is not None:
+        print(f"    -> [提示] A 股代码表获取异常（{str(box['err'])[:60]}），复用本地缓存。")
+        return st_bases, normal_names
+
+    a_all = box["df"]
+    if a_all is not None and not a_all.empty and "name" in a_all.columns:
+        for raw_name in a_all["name"].dropna().astype(str):
+            nm = raw_name.strip().replace(" ", "")
+            if re.search(r"ST|退市|退$", nm, re.IGNORECASE):
+                base = re.sub(r"^\*?ST", "", nm, flags=re.IGNORECASE)
+                base = re.sub(r"(?:退市|退)$", "", base).strip()
+                if len(base) >= 2:
+                    st_bases.add(base)
+            else:
+                if len(nm) >= 2:
+                    normal_names.add(nm)
     return st_bases, normal_names
 
 
