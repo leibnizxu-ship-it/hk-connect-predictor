@@ -60,8 +60,9 @@ HIST_5Y_DIR.mkdir(parents=True, exist_ok=True)
 
 GROUND_TRUTH_CSV = BACKTEST_DIR / "ground_truth_5y.csv"
 THRESHOLDS_CSV = BACKTEST_DIR / "historical_thresholds_5y.csv"
+ALL_ADJUSTMENTS_CSV = BACKTEST_DIR / "ggt_adjustments_all.csv"
 SNAP_5Y_CSV = BACKTEST_DIR / "snapshot_5y.csv"
-OUT_REPORT_XLSX = OUTPUT_DIR / "港股通模型五年回测误差报告.xlsx"
+OUT_REPORT_XLSX = OUTPUT_DIR / "港股通模型五年回测误差报告_优化后.xlsx"
 
 # 2024_1231 起恒指公司将 12 个月平均市值口径由“月末平均市值”切换为“非停牌日均市值”
 DAILY_AVG_START_LABEL = "2024_1231"
@@ -678,23 +679,43 @@ def run_backtest(workers: int = 8) -> pd.DataFrame:
     for _, r in gt.iterrows():
         action_map[(r["symbol"], r["review_label"])] = str(r["actual_action"]).strip().upper()
 
-    # 反推每只股票在每期考察前的港股通在池状态 in_ggt_before[symbol][review_label]
+    # 反推每只股票在每期考察截止日的港股通在池状态 in_ggt_before[symbol][review_label]。
+    # 必须使用完整调整事件表（半年度定期调整 + 季度快速纳入 + 临时调出等），
+    # 仅用半年度事件会漏掉期间调出，导致已属成份股的标的被误判为“非成份股”。
+    if not ALL_ADJUSTMENTS_CSV.exists():
+        raise FileNotFoundError(
+            f"缺少完整港股通调整历史文件 {ALL_ADJUSTMENTS_CSV}，请先运行 fetch_backtest_truth.py 生成"
+        )
+    adj_all = pd.read_csv(ALL_ADJUSTMENTS_CSV, dtype={"symbol": str})
+    adj_all["symbol"] = adj_all["symbol"].astype(str).str.zfill(5)
+    adj_all["effective_date"] = adj_all["effective_date"].astype(str).str.strip().str.slice(0, 10)
+    all_events: dict[str, list[tuple[str, str]]] = {}
+    for r in adj_all.itertuples(index=False):
+        all_events.setdefault(r.symbol, []).append((str(r.effective_date), str(r.action).strip().upper()))
+    for s in all_events:
+        all_events[s].sort(key=lambda x: x[0], reverse=True)
+    cutoff_by_label = {
+        str(r.review_label): pd.to_datetime(str(r.end_date), errors="coerce").strftime("%Y-%m-%d")
+        for r in periods.itertuples(index=False)
+    }
+    uni_symbol_set_local = set(uni["symbol"])
+
+    def _membership_at_cutoff(sym: str, cutoff: str) -> bool:
+        """以当前在池状态为起点，按完整事件表逆序回放到 cutoff 日，得到截止日收盘时的在池状态。"""
+        state = _safe_bool(meta_map[sym].get("in_current_ggt"), False) if sym in uni_symbol_set_local else False
+        for eff, act in all_events.get(sym, []):
+            if eff <= cutoff:
+                break
+            if act == "ADD":
+                state = False
+            elif act == "REMOVE":
+                state = True
+        return state
+
     in_ggt_before_map: dict[tuple[str, str], bool] = {}
     for s in all_symbols:
-        in_uni = s in set(uni["symbol"])
-        cur_state = _safe_bool(meta_map[s].get("in_current_ggt"), False) if in_uni else False
-        # 从最新一期倒推回最早一期
-        state_after = cur_state
-        for lbl in reversed(period_labels):
-            act = action_map.get((s, lbl))
-            if act == "ADD":
-                state_before = False
-            elif act == "REMOVE":
-                state_before = True
-            else:
-                state_before = state_after
-            in_ggt_before_map[(s, lbl)] = state_before
-            state_after = state_before
+        for lbl in period_labels:
+            in_ggt_before_map[(s, lbl)] = _membership_at_cutoff(s, cutoff_by_label[lbl])
 
     # 逐期执行严格无前视偏差的时点回测
     records = []
@@ -746,11 +767,13 @@ def run_backtest(workers: int = 8) -> pd.DataFrame:
                 continue
 
             # 2. 严格按 sfc_ann_date <= cutoff_date 与 24 个月时效窗口分级过滤 SFC 股权高度集中
-            sfc_hard_pit, sfc_legacy_pit, sfc_age_pit = _classify_sfc_status(
+            sfc_tier_pit, sfc_age_pit = _classify_sfc_status(
                 meta.get("sfc_high_conc_flag"),
                 meta.get("sfc_ann_date"),
                 end_dt,
             )
+            sfc_hard_pit = sfc_tier_pit == "hard"
+            sfc_legacy_pit = sfc_tier_pit in ("mid", "legacy")
             sfc_pit = sfc_hard_pit or sfc_legacy_pit
 
             in_ggt_before = in_ggt_before_map[(s, lbl)]
@@ -887,7 +910,7 @@ def run_backtest(workers: int = 8) -> pd.DataFrame:
         [
             {"说明项": "回测时间范围", "内容": f"{period_labels[0]} ~ {period_labels[-1]}（共 10 期半年度定期调整，生效日 2022-03 至 2026-09）"},
             {"说明项": "真实标注来源", "内容": "深交所官方《港股通标的证券调整》报表接口（SZSE_SGT_GGTBDTZ），共 518 条真值（ADD 299 / REMOVE 219）"},
-            {"说明项": "防前视偏差措施", "内容": "1) 逐期切片 [start_date, end_date] 日线；2) list_date <= cutoff_date 过滤未上市股；3) sfc_ann_date <= cutoff_date 过滤未来股权集中公告；4) 2024_1231 前用月末均值、起用非停牌日均市值"},
+            {"说明项": "防前视偏差措施", "内容": "1) 逐期切片 [start_date, end_date] 日线；2) list_date <= cutoff_date 过滤未上市股；3) sfc_ann_date <= cutoff_date 过滤未来股权集中公告；4) 2024_1231 前用月末均值、起用非停牌日均市值；5) 以全量港股通调整事件表（含季度/临时调出）从当前在池状态逆序回放到各期截止日，重建考察前在池状态"},
             {"说明项": "静态快照偏差说明", "内容": "免费公开接口缺乏历史时点总股本与历史财报快照，本回测使用当前已发行港股股本与最新财报快照。基本面权重仅 5%-6% 且在远离门槛时高斯衰减至 0，影响极小；但历史配股/供股/拆合股/H股全流通导致的股本变化会直接影响历史市值估算，是部分 FP/FN 的主要来源。"},
             {"说明项": "动态门槛 MAE/MAPE 结论", "内容": f"静态兜底线(92/59亿)跨周期 MAE 达 {static_in_mae:.1f}/{static_out_mae:.1f}亿 (MAPE {static_in_mape:.1f}%/{static_out_mape:.1f}%)；上期滚动基线 MAE 降至 {roll_in_mae:.1f}/{roll_out_mae:.1f}亿 (MAPE {roll_in_mape:.1f}%/{roll_out_mape:.1f}%)，印证全市场动态 94%/96% 测算的必要性。"},
         ]
@@ -949,7 +972,7 @@ def run_backtest(workers: int = 8) -> pd.DataFrame:
             err_df.to_excel(writer, sheet_name="典型误判案例与归因(FP_FN)", index=False)
             res_df.to_excel(writer, sheet_name="五年全量回测明细", index=False)
     except PermissionError:
-        target_xlsx = OUTPUT_DIR / "港股通模型五年回测误差报告_优化后.xlsx"
+        target_xlsx = OUTPUT_DIR / f"港股通模型五年回测误差报告_优化后_{time.strftime('%Y%m%d_%H%M%S')}.xlsx"
         with pd.ExcelWriter(target_xlsx, engine="openpyxl") as writer:
             overall_df.to_excel(writer, sheet_name="总体回测汇总与方法说明", index=False, startrow=0)
             notes_df.to_excel(writer, sheet_name="总体回测汇总与方法说明", index=False, startrow=len(overall_df) + 3)

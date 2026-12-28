@@ -9,6 +9,7 @@
 输出文件：
 - data/backtest/ground_truth_5y.csv
 - data/backtest/historical_thresholds_5y.csv
+- data/backtest/ggt_adjustments_all.csv（全量港股通调整事件，用于时点回测的历期在池状态重建）
 """
 
 from __future__ import annotations
@@ -149,7 +150,7 @@ def _is_temp_counter(symbol: str, name_cn: str, name_en: str) -> bool:
     return False
 
 
-def fetch_szse_adjustments() -> pd.DataFrame:
+def _download_szse_raw() -> pd.DataFrame:
     resp = requests.get(SZSE_ADJUST_XLSX_URL, headers=HTTP_HEADERS, timeout=30)
     resp.raise_for_status()
     raw = pd.read_excel(io.BytesIO(resp.content), dtype=str)
@@ -159,6 +160,13 @@ def fetch_szse_adjustments() -> pd.DataFrame:
     missing = required_cols - set(raw.columns)
     if missing:
         raise ValueError(f"深交所报表缺少预期列: {missing}，实际列为 {list(raw.columns)}")
+    return raw
+
+
+def fetch_szse_adjustments(raw: pd.DataFrame | None = None) -> pd.DataFrame:
+    if raw is None:
+        raw = _download_szse_raw()
+    raw = raw.copy()
 
     date_to_meta = {item["effective_date"]: item for item in SEMI_ANNUAL_REVIEWS}
     raw["调整生效日期"] = raw["调整生效日期"].astype(str).str.strip().str.slice(0, 10)
@@ -208,6 +216,44 @@ def fetch_szse_adjustments() -> pd.DataFrame:
     return df
 
 
+def fetch_all_adjustments(raw: pd.DataFrame | None = None) -> pd.DataFrame:
+    """全量港股通调整事件（2016-12 至今，含半年度定期调整、季度快速纳入、临时调出等）。"""
+    if raw is None:
+        raw = _download_szse_raw()
+    raw = raw.copy()
+    raw["调整生效日期"] = raw["调整生效日期"].astype(str).str.strip().str.slice(0, 10)
+    records = []
+    for _, row in raw.iterrows():
+        sym = str(row["证券代码"]).strip().zfill(5)
+        action_cn = str(row["调整内容"]).strip()
+        if action_cn not in ACTION_MAP:
+            continue
+        raw_cn = row["中文简称"]
+        raw_en = row.get("英文简称", "")
+        name_cn = "" if pd.isna(raw_cn) else str(raw_cn).strip()
+        name_en = "" if pd.isna(raw_en) else str(raw_en).strip()
+        if _is_temp_counter(sym, name_cn, name_en):
+            continue
+        name_display = name_cn if name_cn and name_cn.lower() != "nan" else name_en
+        records.append(
+            {
+                "symbol": sym,
+                "name": name_display,
+                "action": ACTION_MAP[action_cn],
+                "effective_date": str(row["调整生效日期"]).strip(),
+            }
+        )
+    df = pd.DataFrame(records)
+    if df.empty:
+        return df
+    df = (
+        df.drop_duplicates(subset=["symbol", "effective_date", "action"], keep="first")
+        .sort_values(["effective_date", "symbol", "action"])
+        .reset_index(drop=True)
+    )
+    return df
+
+
 def build_thresholds_df() -> pd.DataFrame:
     rows = [
         {
@@ -222,17 +268,22 @@ def build_thresholds_df() -> pd.DataFrame:
 
 
 def main() -> None:
-    gt_df = fetch_szse_adjustments()
+    raw = _download_szse_raw()
+    gt_df = fetch_szse_adjustments(raw)
+    all_df = fetch_all_adjustments(raw)
     th_df = build_thresholds_df()
 
     gt_path = BACKTEST_DIR / "ground_truth_5y.csv"
     th_path = BACKTEST_DIR / "historical_thresholds_5y.csv"
+    all_path = BACKTEST_DIR / "ggt_adjustments_all.csv"
 
     gt_df.to_csv(gt_path, index=False, encoding="utf-8-sig")
     th_df.to_csv(th_path, index=False, encoding="utf-8-sig")
+    all_df.to_csv(all_path, index=False, encoding="utf-8-sig")
 
     print(f"[完成] 真实调整名单已保存: {gt_path} (共 {len(gt_df)} 条记录)")
     print(f"[完成] 历期动态门槛已保存: {th_path} (共 {len(th_df)} 期)")
+    print(f"[完成] 全量调整事件已保存: {all_path} (共 {len(all_df)} 条记录，覆盖 {all_df['effective_date'].min()} ~ {all_df['effective_date'].max()})")
     print("\n=== 各期真实调入/调出家数汇总 ===")
     summary = (
         gt_df.groupby(["review_label", "effective_date", "actual_action"])
