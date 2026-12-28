@@ -162,8 +162,6 @@ SUPP_TURNOVER_NON_CONST_MIN_PASS_RATIO = 0.50
 # 沪深交易所港股通小型股市值硬门槛（港元，交易所条款仍按 12 个月月末平均市值核验）
 GGT_SMALL_IN_MKTCAP_HKD = 5_000_000_000     # 纳入 >= 50 亿港元
 GGT_SMALL_OUT_MKTCAP_HKD = 4_000_000_000    # 调出 < 40 亿港元
-# 新上市快速纳入通道：上市不满 N 个月且流动性达标，按小型股 50 亿硬底线准入
-NEW_LISTING_FAST_TRACK_MONTHS = 12
 
 # 同股不同权（-W）附加门槛（港元与上市时长）
 WVR_MIN_MKTCAP_HKD = 20_000_000_000         # 考察期日均市值 >= 200 亿港元
@@ -236,7 +234,6 @@ MODEL_CONFIG = {
     "cap_in_prob_faf_soft_hi": 0.50,    # FAF 缓冲带(成交活跃)允许进入边缘博弈带（实证实际入通率约 45%）
     "cap_in_prob_faf_soft_lo": 0.30,    # FAF 缓冲带且成交偏低(<500万/日)的新纳入上限
     "cap_in_prob_faf_soft": 0.35,       # 向后兼容保留字段
-    "cap_in_prob_new_listing": 0.50,    # 新上市（上市<12个月）FAF缓冲/补充测试弱参考允许进入边缘博弈带
     "cap_in_prob_wvr_low_to": 0.30,     # WVR 成交额不足 60 亿港元的新纳入上限
     "cap_in_prob_severe_susp": 0.10,    # 严重停牌的新纳入上限
     "floor_out_prob_illiquid": 0.45,    # 现行标的明确流动性不达标时的最低调出预警概率
