@@ -390,10 +390,12 @@ HISTORY_DISCLOSURE_DATE_OVERRIDES = {
     "2024_0630": ("2024-09-09", "2024-09-10"),  # 公告 2024-09-09，2024-09-10 生效
     "2025_1231": ("2026-03-06", "2026-03-09"),  # 公告 2026-03-06，2026-03-09 生效
 }
+# 历史战绩展示范围：固定从 2024 年半年/季度考察期开始，2023_1231 及更早不再展示。
+HISTORY_START = date(2024, 1, 1)
 
 
 def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
-    """近三年全部披露日的入通预测战绩；逐期带实际入通、漏报 FN、误报 FP 明细。"""
+    """2024 年以来全部披露日的入通预测战绩；逐期带实际入通、漏报 FN、误报 FP 明细。"""
     semi_x = _latest_excel("港股通模型五年回测误差报告_优化后")
     q_x = _latest_excel("港股通331与930季度快速纳入回测与阈值优化报告")
     if semi_x is None or q_x is None:
@@ -405,7 +407,7 @@ def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
         print(f"[WARN] 历史战绩读取失败，跳过：{e}")
         return None, None
 
-    start = (pd.Timestamp(cur_day) - pd.DateOffset(years=3)).date()
+    start = HISTORY_START
     end = cur_day
 
     def _code(v) -> str:
@@ -420,6 +422,8 @@ def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
         df = df[df["_eff"].notna()]
         for rv, g in df.groupby("review_label", sort=False):
             rv_s = _clean_str(rv, "")
+            if rv_s[:4] < "2024":
+                continue
             eff = g["_eff"].iloc[0].strftime("%Y-%m-%d")
             eff_d = g["_eff"].iloc[0].date()
             notice = HISTORY_DISCLOSURE_DATE_OVERRIDES.get(rv_s, (eff, eff))[0]
@@ -504,8 +508,7 @@ def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
     meta = {
         "review": "history",
         "engine": "history",
-        "label": "历史战绩（近三年）",
-        "window_years": 3,
+        "label": "历史战绩（2024 年以来）",
         "from": start.isoformat(),
         "to": end.isoformat(),
         "counts": {
@@ -801,9 +804,9 @@ def export_all(
                 "id": "history",
                 "file": hp.name,
                 "engine": "history",
-                "label": "历史战绩（近三年 · 全部披露日）",
+                "label": "历史战绩（2024 年以来 · 全部披露日）",
                 "status": "history",
-                "status_cn": "近三年",
+                "status_cn": "2024 年以来",
                 "window_open": True,
                 "counts": hist_meta["counts"],
             }
