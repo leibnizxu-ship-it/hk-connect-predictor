@@ -379,10 +379,17 @@ def _estimate_remaining_trading_days(df: pd.DataFrame, start_date: str, cutoff_d
     cutoff_dt = pd.to_datetime(cutoff_date)
 
     ref_dt = None
-    if "fetched_at" in df.columns:
-        parsed = pd.to_datetime(df["fetched_at"], errors="coerce").dropna()
+    # 优先用全市场最新交易日（last_trade_date）作为数据截止日；不能用 max(fetched_at)，
+    # 否则盘中/单股刷新/陈旧日线只要“抓取时间”是今天，就会把旧行情标成今天。
+    if "last_trade_date" in df.columns:
+        parsed = pd.to_datetime(df["last_trade_date"], errors="coerce").dropna()
         if not parsed.empty:
             ref_dt = parsed.max().normalize()
+    if ref_dt is None or pd.isna(ref_dt):
+        if "fetched_at" in df.columns:
+            parsed = pd.to_datetime(df["fetched_at"], errors="coerce").dropna()
+            if not parsed.empty:
+                ref_dt = parsed.max().normalize()
     if ref_dt is None or pd.isna(ref_dt):
         ref_dt = pd.Timestamp.today().normalize()
 

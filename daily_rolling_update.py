@@ -97,8 +97,18 @@ def main() -> None:
                     f"最新 fetched_at={latest_fetch or '—'}，今日={today}），"
                     "拒绝导出陈旧快照；请查看上方失败步骤日志"
                 )
+            # 行情新鲜度：即使元数据抓取成功，最新交易日也不能是超过 7 个自然日的陈旧行情（覆盖周末/长假）
+            df_chk = pd.read_csv(metrics_csv, usecols=lambda c: c in ("last_trade_date",), dtype=str)
+            if "last_trade_date" in df_chk.columns:
+                ltd = pd.to_datetime(df_chk["last_trade_date"], errors="coerce").dropna()
+                latest_trade = ltd.max().date() if not ltd.empty else None
+                if latest_trade is None or (today - latest_trade).days > 7:
+                    raise SystemExit(
+                        f"[FATAL] {rev} 最新交易日 {latest_trade or '—'} 超过 7 天，行情疑似陈旧，拒绝导出"
+                    )
             print(
-                f"[CHECK] {rev} 底表新鲜度通过：fetched_at 今日覆盖 {fetched_today}/{len(fetched)} = {coverage:.1%}",
+                f"[CHECK] {rev} 底表新鲜度通过：fetched_at 今日覆盖 {fetched_today}/{len(fetched)} = {coverage:.1%}，"
+                f"最新交易日 {latest_trade if 'last_trade_date' in df_chk.columns else '—'}",
                 flush=True,
             )
 

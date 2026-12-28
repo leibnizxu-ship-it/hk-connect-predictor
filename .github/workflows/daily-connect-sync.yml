@@ -2,8 +2,9 @@ name: Daily HK Connect Rolling Forecast & Sync
 
 on:
   schedule:
-    # 周一至周五 18:30 HKT（UTC 10:30）：港股收盘且日线落齐后运行，错开 20:10 CCASS 晚班爬虫
-    - cron: "30 10 * * 1-5"
+    # 每天 18:30 HKT（UTC 10:30）：港股收盘且当日日线落齐后按当日数据重算全市场并同步网页；
+    # 周末/公众假期无新行情时沿用最近交易日收盘，保证网站快照每天刷新。
+    - cron: "30 10 * * *"
   workflow_dispatch:
     inputs:
       skip_fetch:
