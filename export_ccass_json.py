@@ -397,7 +397,7 @@ HISTORY_START = date(2024, 1, 1)
 # 依据：回测明细的 pred_prob / pred_reason / mktcap_yi / threshold_yi / list_date，以及 ground_truth 的实际入通时点。
 HISTORY_ERROR_REASONS = {
     ("2024_0331", "02477"): "误报：上市不足3个月（2024-01-12上市），模型按2/3月流动性补充测试给73.4%，但Q1快通实际未纳入；该股2025_1231才入通，属提前预测。",
-    ("2024_0331", "02498"): "漏报：实际快通入通；日均市值184.4亿达线（140亿），但上市仅1个月、模型流动性评估0/3月未达标，封顶25%低于50%决策线。",
+    ("2024_0331", "02498"): "漏报：实际快通入通；日均市值184.4亿达线（140亿），但上市仅1个月、模型流动性评估0/3月未达标，封顶25%低于季度快通55%决策线。",
     ("2024_0630", "00023"): "误报：模型按市值264.1亿、流动性达标给90%；实际2025_1231才重新入通（2023_0630曾调出），属提前预测。",
     ("2024_0630", "02477"): "误报：上市不足12个月的新股，模型按市值151.6亿、流动性补充测试达标给90%；实际2025_1231才入通，属提前预测。",
     ("2024_0630", "02799"): "误报：2023_1231调出后，模型按市值128.5亿、流动性达标给90%；实际2024_1231才重新入通，属提前预测1期。",
@@ -435,10 +435,9 @@ HISTORY_ERROR_REASONS = {
     ("2025_1231", "00069"): "误报：2023_1231调出后未再纳入；模型因换手率处于FAF缓冲带（成交活跃）给50%，实际至2026_0630仍未回归。",
     ("2025_1231", "01440"): "误报：受SFC公告软惩罚但市值370.2亿、换手处FAF缓冲带，模型给50%；实际2026_0630才入通，属提前预测1期。",
     ("2025_1231", "06090"): "漏报：实际入通；当期日均市值89.8亿低于模型94%入围线93.1亿（低3.3亿），模型给38.9%，门槛估算偏高。",
-    ("2026_0630", "01440"): "漏报：实际入通；模型受SFC公告软惩罚+换手达标月数<50%弱参考封顶45%，低于50%决策线（2026-11-23已调出）。",
-    ("2026_0630", "02670"): "漏报：实际入通；2025-10-16上市次新股，成交额达标但换手达标月数<50%弱参考封顶45%（2026-09-23已调出）。",
-    ("2026_0630", "06656"): "漏报：实际入通；2026-04-16上市次新股，成交额达标但换手达标月数<50%弱参考封顶45%。",
-    ("2026_0630", "02225"): "漏报：实际入通；市值103.6亿刚过线101.6亿、流动性达标，但受SFC公告重度软惩罚压至22.9%，低于50%决策线。",
+    ("2026_0630", "02225"): "漏报：实际入通；市值103.6亿刚过线101.6亿、流动性达标，但受SFC公告重度软惩罚压至22.9%，低于45%决策线。",
+    ("2025_0630", "02477"): "误报：成交额达标但换手达标月数<50%弱参考给45%边缘分；实际2025_1231才入通，属提前预测1期。",
+    ("2025_1231", "02670"): "误报：2025-10-16上市次新股，成交额达标但换手达标月数<50%弱参考给45%；实际2026_0630才入通，属提前预测1期（后于2026-09-23调出）。",
 }
 
 
@@ -464,7 +463,11 @@ def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
             s = s[:-2]
         return s.zfill(5) if s.isdigit() else s
 
-    def _collect(df, name_col, pred_col, kind, kind_label, periods):
+    def _collect(df, name_col, kind, kind_label, periods):
+        decision_thr = float(
+            MODEL_CONFIG["decision_in_prob"] if kind == "semi"
+            else QUARTERLY_FAST_ENTRY_CONFIG["decision_in_prob"]
+        )
         df = df.copy()
         df["_eff"] = pd.to_datetime(df["effective_date"], errors="coerce")
         df = df[df["_eff"].notna()]
@@ -479,7 +482,8 @@ def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
             if notice_d < start or notice_d > end:
                 continue
             y = g["y_true"].apply(lambda v: 1 if _clean_int(v, 0) == 1 else 0)
-            p = g[pred_col].apply(lambda v: 1 if _clean_int(v, 0) == 1 else 0)
+            # 与实盘一致的命中阈值：半年度纳入 ≥45%（decision_in_prob），季度快通 ≥55%。
+            p = (pd.to_numeric(g["pred_prob"], errors="coerce").fillna(0.0) >= decision_thr).astype(int)
             tp = int(((y == 1) & (p == 1)).sum())
             fp = int(((y == 0) & (p == 1)).sum())
             fn = int(((y == 1) & (p == 0)).sum())
@@ -498,7 +502,7 @@ def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
                 if is_fp:
                     tail = f"实际于{later[0]}才入通（提前预测）" if later else "此后至最新披露期未再入通"
                     return f"误报：模型给{pct:.1f}%但当期实际未入通；{tail}；模型依据：{basis[:60]}。"
-                return f"漏报：实际入通；模型因{basis[:70]}，仅给{pct:.1f}%（低于50%决策线）。"
+                return f"漏报：实际入通；模型因{basis[:70]}，仅给{pct:.1f}%（低于{decision_thr * 100:.0f}%决策线）。"
 
             def _item(row, with_reason=False, error_reason=None):
                 prob = _clean_num(row.get("pred_prob"), 4, 0.0)
@@ -568,8 +572,8 @@ def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
             _rv = _clean_str(_row.get("review_label"), "")
             _cd = _code(_row.get("symbol"))
             actual_add_periods.setdefault(_cd, set()).add(_rv)
-    _collect(semi, "name", "pred_label_50", "semi", "半年大考", periods)
-    _collect(qtr, "name_cn", "pred_label", "quarterly", "季度快通", periods)
+    _collect(semi, "name", "semi", "半年大考", periods)
+    _collect(qtr, "name_cn", "quarterly", "季度快通", periods)
     if not periods:
         return None, None
 
@@ -599,7 +603,7 @@ def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
             "dates_n": len({p["date"] for p in periods}),
         },
         "summary": summary,
-        "note": "按各期公告披露日归档（交易所名单调整公告发布时间；除 2024_0630、2025_1231 外均与生效日同日）；入通预测口径。误报 FP = 预测入通但实际未入；漏报 FN = 实际入通但预测未入。",
+        "note": "按各期公告披露日归档（交易所名单调整公告发布时间；除 2024_0630、2025_1231 外均与生效日同日）；入通预测口径：半年度纳入概率≥45%、季度快通≥55%（与实盘决策线一致）。误报 FP = 预测入通但实际未入；漏报 FN = 实际入通但预测未入。",
     }
     return {"meta": meta, "periods": periods}, meta
 
