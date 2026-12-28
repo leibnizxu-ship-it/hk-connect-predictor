@@ -42,6 +42,7 @@ from config import (
     FULL_MARKET_MIN_SAMPLES,
     GGT_SMALL_IN_MKTCAP_HKD,
     GGT_SMALL_OUT_MKTCAP_HKD,
+    HSCI_MKTCAP_BASIS,
     HISTORICAL_THRESHOLD_BANDS,
     HSCI_IN_COVERAGE,
     HSCI_LARGE_MID_COVERAGE,
@@ -66,6 +67,11 @@ from config import (
     WVR_MIN_MKTCAP_HKD,
     WVR_MIN_TURNOVER_HKD,
 )
+
+# 主判定口径由 config.HSCI_MKTCAP_BASIS 控制：默认非停牌交易日日均市值（官方 2024_1231 起）
+_MKT_BASIS_MONTH_END = HSCI_MKTCAP_BASIS == "month_end_avg"
+_MKT_BASIS_LABEL = "月末均" if _MKT_BASIS_MONTH_END else "日均"
+_MKT_COL_CN = "考察期月末平均港股市值(亿港元)" if _MKT_BASIS_MONTH_END else "考察期日均港股市值(亿港元)"
 
 
 def _safe_float(val, default: float = np.nan) -> float:
@@ -645,7 +651,7 @@ def score_stock_row(
                 reasons.append(f"市值与流动性均达标({v_type})")
             else:
                 if mkt < in_threshold_hkd:
-                    reasons.append(f"日均市值低于94%入围线({mkt/1e8:.1f}/{in_threshold_hkd/1e8:.1f}亿)")
+                    reasons.append(f"{_MKT_BASIS_LABEL}市值低于94%入围线({mkt/1e8:.1f}/{in_threshold_hkd/1e8:.1f}亿)")
                 if below_50_month_end and mkt >= in_threshold_hkd:
                     reasons.append(f"月末均市值低于交易所50亿线({month_end_mkt/1e8:.1f}亿)")
 
@@ -719,7 +725,7 @@ def score_stock_row(
             reasons.append(f"月末均市值跌破40亿硬红线({month_end_mkt/1e8:.1f}亿)")
             has_risk_reason = True
         elif mkt < out_threshold_hkd:
-            reasons.append(f"日均市值跌破96%保留线({mkt/1e8:.1f}/{out_threshold_hkd/1e8:.1f}亿)")
+            reasons.append(f"{_MKT_BASIS_LABEL}市值跌破96%保留线({mkt/1e8:.1f}/{out_threshold_hkd/1e8:.1f}亿)")
             has_risk_reason = True
 
         if not v_pass:
@@ -846,6 +852,12 @@ def run_prediction(review_key: str = DEFAULT_REVIEW) -> pd.DataFrame:
         )
     else:
         df["avg_month_end_hk_mktcap_hkd"] = np.nan
+    # 主口径开关：默认保持恒指官方非停牌日均市值；仅敏感性测试时切到月末平均市值，
+    # 切换后 94%/96% 动态门槛也会基于同一口径的横截面重新计算，避免“公式换了、门槛没换”。
+    if _MKT_BASIS_MONTH_END:
+        df["effective_hk_mktcap_hkd"] = df["avg_month_end_hk_mktcap_hkd"].fillna(
+            df["effective_hk_mktcap_hkd"]
+        )
 
     df["mktcap_hkd_b"] = df["effective_hk_mktcap_hkd"] / 1e9
     df["mktcap_hkd_yi"] = (df["effective_hk_mktcap_hkd"] / 1e8).round(2)
@@ -1088,6 +1100,13 @@ def run_prediction(review_key: str = DEFAULT_REVIEW) -> pd.DataFrame:
                 "指标": "运行模式",
                 "数值": "全市场动态测算" if is_full_market else "抽样试跑（采用2026_1231实证锚定门槛）",
             },
+            {
+                "指标": "HSCI 主市值口径",
+                "数值": "12个月月末平均市值（敏感性对比，非当前官方主口径）"
+                if _MKT_BASIS_MONTH_END
+                else "非停牌交易日日均市值（官方 2024_1231 起）",
+            },
+            {"指标": "交易所小型股硬门槛口径", "数值": "12个月月末平均市值（50亿纳入 / 40亿调出）"},
             {"指标": "选股池样本总数", "数值": len(df)},
             {"指标": "现行港股通样本数", "数值": int(df["in_current_ggt"].apply(_safe_bool).sum())},
             {"指标": "动态 94% 纳入市值线（亿港元）", "数值": round(effective_in_threshold_hkd / 1e8, 2)},
@@ -1149,7 +1168,7 @@ def run_prediction(review_key: str = DEFAULT_REVIEW) -> pd.DataFrame:
         "pred_category": "预测分类",
         "pred_in_prob_pct": "纳入概率(%)",
         "pred_out_prob_pct": "调出概率(%)",
-        "mktcap_hkd_yi": "考察期日均港股市值(亿港元)",
+        "mktcap_hkd_yi": _MKT_COL_CN,
         "avg_month_end_hk_mktcap_yi": "12个月月末平均市值(亿港元)",
         "req_mktcap_rem_yi": "剩余交易日需维持市值(亿港元)",
         "cum_mktcap_pct": "累计市值占比",
@@ -1175,10 +1194,10 @@ def run_prediction(review_key: str = DEFAULT_REVIEW) -> pd.DataFrame:
     df_view = df[display_cols].rename(columns=rename_cn)
 
     high_in = df_view[df_view["预测分类"].str.startswith("高概率新纳入")].sort_values(
-        ["纳入概率(%)", "考察期日均港股市值(亿港元)"], ascending=False
+        ["纳入概率(%)", _MKT_COL_CN], ascending=False
     )
     high_out = df_view[df_view["预测分类"].str.startswith("高概率调出")].sort_values(
-        ["调出概率(%)", "考察期日均港股市值(亿港元)"], ascending=[False, True]
+        ["调出概率(%)", _MKT_COL_CN], ascending=[False, True]
     )
     borderline = df_view[df_view["预测分类"].str.startswith("边缘博弈")].sort_values(
         ["纳入概率(%)", "调出概率(%)"], ascending=False
@@ -1196,7 +1215,7 @@ def run_prediction(review_key: str = DEFAULT_REVIEW) -> pd.DataFrame:
             high_out.to_excel(writer, sheet_name="高概率调出预警", index=False)
             borderline.to_excel(writer, sheet_name="边缘博弈观察池", index=False)
             blocked_df.to_excel(writer, sheet_name="合规排雷清单", index=False)
-            df_view.sort_values("考察期日均港股市值(亿港元)", ascending=False).to_excel(
+            df_view.sort_values(_MKT_COL_CN, ascending=False).to_excel(
                 writer, sheet_name="全量明细表", index=False
             )
     except PermissionError:
@@ -1208,7 +1227,7 @@ def run_prediction(review_key: str = DEFAULT_REVIEW) -> pd.DataFrame:
             high_out.to_excel(writer, sheet_name="高概率调出预警", index=False)
             borderline.to_excel(writer, sheet_name="边缘博弈观察池", index=False)
             blocked_df.to_excel(writer, sheet_name="合规排雷清单", index=False)
-            df_view.sort_values("考察期日均港股市值(亿港元)", ascending=False).to_excel(
+            df_view.sort_values(_MKT_COL_CN, ascending=False).to_excel(
                 writer, sheet_name="全量明细表", index=False
             )
         print(f"[警告] 原文件被 Excel 占用，已自动回退保存至：{target_xlsx}")

@@ -10,6 +10,7 @@ Step 2: 抓取个股证券资料、港股股本/市值、考察期日线行情�
 import argparse
 import math
 import random
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -18,6 +19,8 @@ import akshare as ak
 import numpy as np
 import pandas as pd
 import requests
+from akshare.stock.cons import hk_js_decode, hk_sina_stock_hist_url
+from py_mini_racer import MiniRacer
 from tqdm import tqdm
 
 from config import (
@@ -32,6 +35,34 @@ from config import (
     REQUEST_SLEEP_RANGE,
     REVIEW_PRESETS,
 )
+
+# 新浪港股日线的 JS 解密依赖 py_mini_racer(V8)。akshare 原实现每次调用都新建 MiniRacer，
+# 在 ThreadPoolExecutor 并发下会触发 V8 FATAL: Check failed: !IsConfigurablePoolInitialized()，
+# 导致全市场抓取进程直接崩溃（GitHub Actions 2026-12-23~25 每日任务失败但被 allow_fail 掩盖的根因）。
+# 这里网络请求仍可并发，只把 MiniRacer 的创建与 JS 解码用锁串行化。
+_SINA_JS_LOCK = threading.Lock()
+
+
+def fetch_hk_hist_sina_safe(symbol: str, timeout: int = 20) -> pd.DataFrame:
+    """线程安全地抓取新浪港股不复权日线，返回与 ak.stock_hk_hist_sina 相同结构的 DataFrame。"""
+    url = hk_sina_stock_hist_url.format(symbol)
+    resp = requests.get(url, headers=HTTP_HEADERS, timeout=timeout)
+    resp.raise_for_status()
+    payload = resp.text.split("=")[1].split(";")[0].replace('"', "")
+    with _SINA_JS_LOCK:
+        ctx = MiniRacer()
+        ctx.eval(hk_js_decode)
+        dict_list = ctx.call("d", payload)
+    data_df = pd.DataFrame(dict_list)
+    if data_df.empty:
+        return data_df
+    data_df.index = pd.to_datetime(data_df["date"], errors="coerce").dt.tz_localize(None)
+    data_df.index.name = "date"
+    data_df = data_df.drop(columns=["date"]).astype("float")
+    data_df = data_df[~data_df.index.duplicated(keep="first")].sort_index()
+    data_df = data_df.reset_index()
+    data_df["date"] = pd.to_datetime(data_df["date"]).dt.date
+    return data_df
 
 
 def fetch_faf_one(symbol: str, issued_shares_hk: float) -> dict:
@@ -243,7 +274,7 @@ def fetch_hist_and_growth_one(
     if df_hist is None:
         # 优先使用新浪港股日线（无东方财富 push2 限流问题），失败再回退东方财富日线
         try:
-            raw_sina = _retry_call(ak.stock_hk_hist_sina, symbol=symbol)
+            raw_sina = _retry_call(fetch_hk_hist_sina_safe, symbol=symbol)
             if raw_sina is not None and not raw_sina.empty:
                 raw_sina = raw_sina.rename(
                     columns={
@@ -296,10 +327,18 @@ def fetch_hist_and_growth_one(
 
         if trading_days > 0 and not np.isnan(hk_shares) and hk_shares > 0:
             valid["hk_mktcap"] = valid["收盘"] * hk_shares
-            avg_daily_hk_mktcap = valid["hk_mktcap"].mean()
+            # 恒指官方口径：过去 12 个月每个“非停牌交易日”的港股市值简单平均
+            # （成交量>0 才计入；若整段全部零成交则回退到有收盘价的交易日，避免 NaN）
+            active_mkt = valid[valid["成交量"] > 0]
+            avg_daily_hk_mktcap = (
+                float(active_mkt["hk_mktcap"].mean())
+                if not active_mkt.empty
+                else float(valid["hk_mktcap"].mean())
+            )
             latest_close = valid.iloc[-1]["收盘"]
             latest_hk_mktcap = latest_close * hk_shares
-            # 同时计算月末平均市值作为对照参考
+            # 12 个月月末平均市值（交易所小型股 50 亿/40 亿硬门槛口径）：
+            # 每月取最后一个有收盘价交易日市值，再对观测月份取平均；当月未结束时取最新交易日作为近似
             valid["ym"] = valid["日期"].dt.to_period("M")
             month_end_mktcap = valid.groupby("ym")["hk_mktcap"].last().mean()
         else:

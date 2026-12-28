@@ -29,6 +29,7 @@ from config import (
 
 DEFAULT_DEMO_OUT = Path(__file__).resolve().parent.parent / "ccass_tracking" / "demo" / "connect"
 MAX_FILE_BYTES = 90 * 1024  # 严格 < 90KB
+WATCH_IN_MIN_PROB = 30.0  # 观察池下限：纳入概率严格大于 30% 且未达 45% 决策线
 
 
 def _clean_num(val, digits: int = 2, default=None):
@@ -87,6 +88,8 @@ def _classify_semi_bucket(in_ggt: bool, cat: str, in_p: float, out_p: float) -> 
             return "high_in"
         if in_p >= 45.0:
             return "borderline_in"
+        if in_p > WATCH_IN_MIN_PROB:
+            return "watch_in"
         return "other_in"
     else:
         if out_p >= 50.0 or cat.startswith("高概率调出"):
@@ -127,6 +130,11 @@ def _build_semi_payload(review: str) -> tuple[dict, dict] | tuple[None, None]:
     df_sum = pd.read_excel(xlsx, sheet_name="预测摘要与动态门槛").set_index("指标")["数值"]
     df_all = pd.read_excel(xlsx, sheet_name="全量明细表", dtype={"代码": str})
     df_all["code"] = df_all["代码"].astype(str).str.zfill(5)
+    mkt_col = (
+        "考察期日均港股市值(亿港元)"
+        if "考察期日均港股市值(亿港元)" in df_all.columns
+        else "考察期月末平均港股市值(亿港元)"
+    )
 
     # 补充 raw_csv 中的精确布尔旗标与真实 FAF
     raw_map = {}
@@ -146,7 +154,7 @@ def _build_semi_payload(review: str) -> tuple[dict, dict] | tuple[None, None]:
     search_index = []
     # high_out = 调出决策线(out_p>=50%)；high_out_70 = Excel 摘要口径(>=70%高危调出)；
     # blocked = 合规排雷（含持续停牌不予纳入）；blocked_susp 为其中因停牌被拦截者，blocked_compliance 为纯合规硬排雷。
-    counts = {"high_in": 0, "borderline_in": 0, "high_out": 0, "high_out_70": 0, "blocked": 0, "blocked_susp": 0, "blocked_compliance": 0}
+    counts = {"high_in": 0, "borderline_in": 0, "watch_in": 0, "high_out": 0, "high_out_70": 0, "blocked": 0, "blocked_susp": 0, "blocked_compliance": 0}
 
     for _, r in df_all.iterrows():
         code = r["code"]
@@ -155,7 +163,7 @@ def _build_semi_payload(review: str) -> tuple[dict, dict] | tuple[None, None]:
         cat = _clean_str(r.get("预测分类"), "")
         in_p = _clean_num(r.get("纳入概率(%)"), 1, 0.0)
         out_p = _clean_num(r.get("调出概率(%)"), 1, 0.0)
-        mkt = _clean_num(r.get("考察期日均港股市值(亿港元)"), 2, 0.0)
+        mkt = _clean_num(r.get(mkt_col), 2, 0.0)
         me_mkt = _clean_num(r.get("12个月月末平均市值(亿港元)"), 2, mkt)
         req_mkt = _clean_num(r.get("剩余交易日需维持市值(亿港元)"), 2, None)
         vel_pass = _clean_bool(r.get("换手率达标"))
@@ -190,8 +198,8 @@ def _build_semi_payload(review: str) -> tuple[dict, dict] | tuple[None, None]:
         sfc_flag = _clean_bool(r.get("SFC股权高度集中"))
 
         # 精简全市场检索索引（涵盖全部现行港股通 + 全部 >=20亿 港股 + 全部可行动标的，控单文件 <90KB）
-        b_short = {"high_in": "hi", "borderline_in": "bi", "high_out": "ho", "borderline_out": "bo", "blocked": "bk", "safe": "sf"}.get(bucket, "ot")
-        is_actionable = bucket in ("high_in", "borderline_in", "high_out", "blocked") or (bucket == "borderline_out")
+        b_short = {"high_in": "hi", "borderline_in": "bi", "watch_in": "wi", "high_out": "ho", "borderline_out": "bo", "blocked": "bk", "safe": "sf"}.get(bucket, "ot")
+        is_actionable = bucket in ("high_in", "borderline_in", "watch_in", "high_out", "blocked") or (bucket == "borderline_out")
         if is_actionable or in_ggt or (mkt >= 20.0):
             prob_main = out_p if in_ggt else in_p
             search_index.append([code, name[:10], 1 if in_ggt else 0, prob_main, round(mkt, 1), b_short])
@@ -214,7 +222,7 @@ def _build_semi_payload(review: str) -> tuple[dict, dict] | tuple[None, None]:
                     "name": name,
                     "in_ggt": in_ggt,
                     "bucket": bucket,
-                    "cat": cat,
+                    "cat": "观察池(>30%)" if bucket == "watch_in" else cat,
                     "in_p": in_p,
                     "out_p": out_p,
                     "mkt": mkt,
@@ -240,7 +248,7 @@ def _build_semi_payload(review: str) -> tuple[dict, dict] | tuple[None, None]:
             )
 
     # 排序：高概率纳入/边缘按 in_p 降序，调出按 out_p 降序，排雷按 mkt 降序
-    b_order = {"high_in": 0, "borderline_in": 1, "high_out": 2, "borderline_out": 3, "blocked": 4}
+    b_order = {"high_in": 0, "borderline_in": 1, "watch_in": 2, "high_out": 3, "borderline_out": 4, "blocked": 5}
     items.sort(key=lambda x: (b_order.get(x["bucket"], 9), -(x["out_p"] if x["in_ggt"] else x["in_p"]), -x["mkt"]))
 
     meta = {
@@ -253,8 +261,9 @@ def _build_semi_payload(review: str) -> tuple[dict, dict] | tuple[None, None]:
         "ggt_n": ggt_n,
         "in_cut_yi": in_cut,
         "out_cut_yi": out_cut,
+        "mkt_basis": _clean_str(df_sum.get("HSCI 主市值口径"), "非停牌交易日日均市值（官方 2024_1231 起）"),
         "counts": counts,
-        "thresholds": {"in_border": 45, "in_high": 75, "out_high": 50, "out_high_strict": 70},
+        "thresholds": {"in_watch": WATCH_IN_MIN_PROB, "in_border": 45, "in_high": 75, "out_high": 50, "out_high_strict": 70},
         "weights": {
             "in": MODEL_CONFIG["in_weights"],
             "out": MODEL_CONFIG["out_weights"],
@@ -263,6 +272,7 @@ def _build_semi_payload(review: str) -> tuple[dict, dict] | tuple[None, None]:
         "count_notes": {
             "high_out": "调出决策线(调出概率>=50%)单元格家数",
             "high_out_70": "与 Excel 摘要同口径的高危调出(>=70%)家数",
+            "watch_in": "观察池：纳入概率严格大于30%且未达45%决策线的非港股通标的（仅展示跟踪，不进入可行动池）",
             "blocked": "合规排雷合计(含持续停牌不予纳入)",
             "blocked_susp": "其中因持续停牌拦截家数",
             "blocked_compliance": "其中纯合规硬排雷(SFC/-S/-SS/-PF/高危合规调出)家数",

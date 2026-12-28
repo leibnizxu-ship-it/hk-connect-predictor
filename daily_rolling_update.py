@@ -19,6 +19,8 @@ import sys
 from datetime import date, datetime
 from pathlib import Path
 
+import pandas as pd
+
 from config import BASE_DIR, RAW_DIR, get_upcoming_reviews
 from export_ccass_json import DEFAULT_DEMO_OUT, MAX_FILE_BYTES, export_all
 
@@ -27,10 +29,11 @@ def _run_step(cmd: list[str], title: str, allow_fail: bool = False) -> bool:
     print(f"\n[STEP] {title}\n  cmd: {' '.join(cmd)}", flush=True)
     res = subprocess.run(cmd, cwd=str(BASE_DIR))
     if res.returncode != 0:
-        msg = f"[WARN] {title} exited with code {res.returncode}"
+        msg = f"[ERROR] {title} exited with code {res.returncode}"
         if allow_fail:
-            print(msg + "（将回退使用已有缓存继续）", flush=True)
+            print(msg + "（allow_fail=True，回退使用已有缓存继续）", flush=True)
             return False
+        print(msg + "；终止导出，避免把陈旧缓存当最新快照同步上线", flush=True)
         raise SystemExit(res.returncode)
     return True
 
@@ -53,7 +56,7 @@ def main() -> None:
 
     if not args.skip_fetch:
         # 1. 刷新基础证券池（HKEX + 现行港股通 + SFC + A+H）
-        _run_step([py, "fetch_universe.py"], "刷新港股主板证券池与监管排雷名单", allow_fail=True)
+        _run_step([py, "fetch_universe.py"], "刷新港股主板证券池与监管排雷名单")
 
     semi_reviews = [r["id"] for r in upcoming if r["engine"] == "semi"]
     for rev in semi_reviews:
@@ -61,7 +64,6 @@ def main() -> None:
             _run_step(
                 [py, "fetch_market_and_fin.py", "--review", rev, "--workers", str(args.workers), "--refresh"],
                 f"增量刷新 {rev} 全市场日线与指标",
-                allow_fail=True,
             )
         if not args.skip_semi_model:
             metrics_csv = RAW_DIR / f"stock_metrics_{rev}.csv"
@@ -69,10 +71,27 @@ def main() -> None:
                 _run_step(
                     [py, "predict_connect.py", "--review", rev],
                     f"运行 {rev} 半年大考概率校准与 Excel 生成",
-                    allow_fail=True,
                 )
             else:
                 print(f"[SKIP] 未找到 {metrics_csv.name}，跳过 {rev} 预测", flush=True)
+
+    # 2.5 新鲜度门禁：非 --skip-fetch 模式下，半年度底表必须刷新到今日，防止“抓取失败→仍用旧缓存→任务仍绿”
+    if not args.skip_fetch:
+        for rev in semi_reviews:
+            metrics_csv = RAW_DIR / f"stock_metrics_{rev}.csv"
+            if not metrics_csv.exists():
+                raise SystemExit(f"[FATAL] 缺少 {metrics_csv.name}，拒绝导出陈旧快照")
+            fetched = pd.to_datetime(
+                pd.read_csv(metrics_csv, usecols=["fetched_at"], dtype=str)["fetched_at"],
+                errors="coerce",
+            ).dropna()
+            latest_fetch = fetched.max().date() if not fetched.empty else None
+            if latest_fetch != today:
+                raise SystemExit(
+                    f"[FATAL] {rev} 底表未刷新到今日（最新 fetched_at={latest_fetch or '—'}，今日={today}），"
+                    "拒绝导出陈旧快照；请查看上方失败步骤日志"
+                )
+            print(f"[CHECK] {rev} 底表新鲜度通过：fetched_at 最新 {latest_fetch}", flush=True)
 
     # 3. 导出未来 4 个入通日（2 半年大考 + 2 季度快通）+ 历史 10 期基准 + index.json
     print("\n[STEP] 原子导出全年四季滚动 JSON 快照", flush=True)

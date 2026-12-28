@@ -7,6 +7,7 @@ Step 1: 抓取基础选股池与合规排雷名单（全部来自官方公开源
 
 import io
 import re
+import time
 import warnings
 from datetime import datetime
 
@@ -26,6 +27,27 @@ from config import (
 warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
 
 
+def _get_with_retry(url: str, timeout: int = 30, attempts: int = 4):
+    """HTTP GET 带指数退避重试：防止交易所/监管站点偶发 Connection reset 让整日刷新失败。"""
+    last_exc = None
+    for i in range(attempts):
+        try:
+            resp = requests.get(url, headers=HTTP_HEADERS, timeout=timeout)
+            resp.raise_for_status()
+            return resp
+        except Exception as exc:
+            last_exc = exc
+            if i < attempts - 1:
+                wait = 2 ** i
+                print(
+                    f"    -> [重试] {url.split('/')[2]} 请求失败({type(exc).__name__})，"
+                    f"{wait}s 后第 {i + 2}/{attempts} 次尝试",
+                    flush=True,
+                )
+                time.sleep(wait)
+    raise last_exc
+
+
 def _norm_hk_code(val) -> str:
     """将港股代码规范为 5 位字符串，例如 700 -> '00700'。"""
     s = re.sub(r"\D", "", str(val).strip())
@@ -35,8 +57,7 @@ def _norm_hk_code(val) -> str:
 def fetch_hkex_main_board() -> pd.DataFrame:
     """下载港交所官方证券清单，筛选主板港币计价股票（Equity Securities (Main Board)）。"""
     print("[1/3] 正在下载港交所官方 ListOfSecurities.xlsx ...")
-    resp = requests.get(HKEX_SECURITIES_XLSX_URL, headers=HTTP_HEADERS, timeout=30)
-    resp.raise_for_status()
+    resp = _get_with_retry(HKEX_SECURITIES_XLSX_URL)
 
     df = pd.read_excel(io.BytesIO(resp.content), header=2)
     df.columns = [str(c).strip() for c in df.columns]
@@ -104,8 +125,7 @@ def fetch_hkex_main_board() -> pd.DataFrame:
 def fetch_szse_ggt_list() -> pd.DataFrame:
     """下载深交所官方港股通标的清单（覆盖现行全量港股通合资格股票）。"""
     print("[2/3] 正在下载深交所官方现行港股通标的名单 ...")
-    resp = requests.get(SZSE_GGT_XLSX_URL, headers=HTTP_HEADERS, timeout=30)
-    resp.raise_for_status()
+    resp = _get_with_retry(SZSE_GGT_XLSX_URL)
 
     df = pd.read_excel(io.BytesIO(resp.content))
     df.columns = [str(c).strip() for c in df.columns]
@@ -124,8 +144,7 @@ def fetch_szse_ggt_list() -> pd.DataFrame:
 def fetch_sfc_high_concentration() -> pd.DataFrame:
     """抓取香港证监会（SFC）股权高度集中公告名单。"""
     print("[3/3] 正在抓取香港证监会（SFC）股权高度集中公告名单 ...")
-    resp = requests.get(SFC_HIGH_CONC_URL, headers=HTTP_HEADERS, timeout=30)
-    resp.raise_for_status()
+    resp = _get_with_retry(SFC_HIGH_CONC_URL)
 
     soup = BeautifulSoup(resp.text, "lxml")
     records = []
