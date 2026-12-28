@@ -384,7 +384,7 @@ def _build_quarterly_payload() -> tuple[dict, dict] | tuple[None, None]:
 
 
 def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
-    """近三年全部披露日（按各期生效日）的入通预测战绩；逐期带实际入通、漏报 FN、误报 FP 明细。"""
+    """近三年全部调整生效日的入通预测战绩；逐期带实际入通、漏报 FN、误报 FP 明细。"""
     semi_x = _latest_excel("港股通模型五年回测误差报告_优化后")
     q_x = _latest_excel("港股通331与930季度快速纳入回测与阈值优化报告")
     if semi_x is None or q_x is None:
@@ -504,7 +504,7 @@ def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
             "dates_n": len({p["date"] for p in periods}),
         },
         "summary": summary,
-        "note": "按各期生效/披露日归档；入通预测口径。误报 FP = 预测入通但实际未入；漏报 FN = 实际入通但预测未入。",
+        "note": "按各期调整生效日（交易所公告的生效日期）归档；入通预测口径。误报 FP = 预测入通但实际未入；漏报 FN = 实际入通但预测未入。",
     }
     return {"meta": meta, "periods": periods}, meta
 
@@ -788,7 +788,7 @@ def export_all(
                 "id": "history",
                 "file": hp.name,
                 "engine": "history",
-                "label": "历史战绩（近三年 · 全部披露日）",
+                "label": "历史战绩（近三年 · 全部生效日）",
                 "status": "history",
                 "status_cn": "近三年",
                 "window_open": True,
