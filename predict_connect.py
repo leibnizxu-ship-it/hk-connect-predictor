@@ -48,6 +48,7 @@ from config import (
     HSCI_LARGE_MID_COVERAGE,
     HSCI_OUT_COVERAGE,
     MODEL_CONFIG,
+    NEW_LISTING_FAST_TRACK_MONTHS,
     OUTPUT_DIR,
     RAW_DIR,
     REVIEW_PRESETS,
@@ -169,6 +170,21 @@ def _check_wvr_listing_duration(list_date_val, cutoff_dt: pd.Timestamp) -> tuple
     if cutoff_dt < req_dt:
         return False, f"WVR上市未满6个月+20交易日(上市日{list_dt.strftime('%Y-%m-%d')}，需满{req_dt.strftime('%Y-%m-%d')})"
     return True, ""
+
+
+def _is_new_listing(list_date_val, cutoff_dt: pd.Timestamp, months: int = NEW_LISTING_FAST_TRACK_MONTHS) -> bool:
+    """是否上市不满 months 个月（快速纳入通道观察期）。"""
+    if list_date_val is None:
+        return False
+    try:
+        if pd.isna(list_date_val):
+            return False
+    except (TypeError, ValueError):
+        pass
+    ld = pd.to_datetime(str(list_date_val).strip(), errors="coerce")
+    if pd.isna(ld):
+        return False
+    return ld <= cutoff_dt < ld + pd.DateOffset(months=months)
 
 
 def _check_velocity_pass(
@@ -608,7 +624,11 @@ def score_stock_row(
                 else:
                     action = "暂不达标"
         else:
-            raw_margin = (mkt - in_threshold_hkd) / in_threshold_hkd
+            # 新上市快速纳入：上市 <12 个月、流动性常规达标，按 50 亿港元硬底线准入（不套用 94% 线）
+            is_new_listing = _is_new_listing(list_date_val, cutoff_dt)
+            fast_track = is_new_listing and v_pass and GGT_SMALL_IN_MKTCAP_HKD < in_threshold_hkd
+            eff_in_threshold = GGT_SMALL_IN_MKTCAP_HKD if fast_track else in_threshold_hkd
+            raw_margin = (mkt - eff_in_threshold) / eff_in_threshold
             eff_margin = raw_margin + mom_delta
             s_mkt = math.tanh(eff_margin / tanh_scale)
 
@@ -639,26 +659,30 @@ def score_stock_row(
             in_prob = _sigmoid(in_logit_scale * time_lock * linear_score + in_intercept + me_pen + sfc_in_pen)
 
             if not v_pass:
+                new_cap = MODEL_CONFIG["cap_in_prob_new_listing"] if is_new_listing else 0.0
                 if v_supp_weak:
-                    in_prob = min(in_prob, MODEL_CONFIG["cap_in_prob_supp_weak"])
+                    in_prob = min(in_prob, max(MODEL_CONFIG["cap_in_prob_supp_weak"], new_cap))
                     reasons.append("成交额达标但换手达标月数<50%(弱参考)")
                 elif v_faf_active:
-                    in_prob = min(in_prob, MODEL_CONFIG["cap_in_prob_faf_soft_hi"])
+                    in_prob = min(in_prob, max(MODEL_CONFIG["cap_in_prob_faf_soft_hi"], new_cap))
                     reasons.append("换手率处于FAF缓冲带(成交活跃，需复核自由流通股本)")
                 elif v_faf_soft:
-                    in_prob = min(in_prob, MODEL_CONFIG["cap_in_prob_faf_soft_lo"])
+                    in_prob = min(in_prob, max(MODEL_CONFIG["cap_in_prob_faf_soft_lo"], new_cap))
                     reasons.append("换手率处于FAF缓冲带(成交偏低)")
                 else:
-                    in_prob = min(in_prob, MODEL_CONFIG["cap_in_prob_illiquid"])
+                    in_prob = min(in_prob, max(MODEL_CONFIG["cap_in_prob_illiquid"], new_cap))
                     reasons.append("换手率测试未达标")
             if severe_susp:
                 in_prob = min(in_prob, MODEL_CONFIG["cap_in_prob_severe_susp"])
 
-            if mkt >= in_threshold_hkd and v_pass and not susp_risk and not below_50_month_end:
-                reasons.append(f"市值与流动性均达标({v_type})")
+            if mkt >= eff_in_threshold and v_pass and not susp_risk and not below_50_month_end:
+                if fast_track and mkt < in_threshold_hkd:
+                    reasons.append(f"新上市快速纳入通道(市值≥50亿且{v_type})")
+                else:
+                    reasons.append(f"市值与流动性均达标({v_type})")
             else:
-                if mkt < in_threshold_hkd:
-                    reasons.append(f"{_MKT_BASIS_LABEL}市值低于94%入围线({mkt/1e8:.1f}/{in_threshold_hkd/1e8:.1f}亿)")
+                if mkt < eff_in_threshold:
+                    reasons.append(f"{_MKT_BASIS_LABEL}市值低于入围线({mkt/1e8:.1f}/{eff_in_threshold/1e8:.1f}亿)")
                 if below_50_month_end and mkt >= in_threshold_hkd:
                     reasons.append(f"月末均市值低于交易所50亿线({month_end_mkt/1e8:.1f}亿)")
 

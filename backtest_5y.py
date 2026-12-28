@@ -52,6 +52,7 @@ from predict_connect import (
     _safe_bool,
     _safe_float,
     _sigmoid,
+    score_stock_row,
 )
 
 BACKTEST_DIR = DATA_DIR / "backtest"
@@ -282,19 +283,16 @@ def _score_single_stock_pit(
     lm_threshold_hkd: float,
     use_daily_avg: bool,
 ) -> dict:
-    """
-    复用 config.MODEL_CONFIG 与 predict_connect 核心函数计算单只股票在截算日的纳入/调出概率。
-    截算日评估时 progress=1.0, time_lock=t_max, mom_delta=0.0。
-    """
+    """调用实盘统一打分函数 score_stock_row，保证回测与线上口径一致。"""
     s_row = pd.Series(row)
     sym = str(row["symbol"]).zfill(5)
     is_wvr = _safe_bool(row.get("is_wvr"), False)
     is_secondary = _safe_bool(row.get("is_secondary_listing"), False)
     is_stapled = _safe_bool(row.get("is_stapled"), False)
-    sfc_hard = _safe_bool(row.get("sfc_hard_block_pit"), False)
-    sfc_legacy = _safe_bool(row.get("sfc_legacy_warn_pit"), False)
+    sfc_tier = str(row.get("sfc_tier_pit", "none") or "none")
     sfc_age_m = _safe_float(row.get("sfc_age_months_pit"), np.nan)
-    blocked = sfc_hard or is_secondary or is_stapled
+    is_pf_issue = _safe_bool(row.get("is_public_float_issue"), False)
+    is_ah_st = _safe_bool(row.get("is_ah_st"), False)
 
     trading_days = _safe_float(row.get("trading_days"), 0.0)
     zero_vol_days = _safe_float(row.get("zero_vol_days"), 0.0)
@@ -307,183 +305,60 @@ def _score_single_stock_pit(
 
     avg_daily_mkt = _safe_float(row.get("avg_daily_hk_mktcap_hkd"), 0.0)
     month_end_mkt = _safe_float(row.get("avg_month_end_hk_mktcap_hkd"), avg_daily_mkt)
-    # 遵循当期恒指正式口径（2024_1231 前用月末均值，2024_1231 起用非停牌日均）
     mkt = avg_daily_mkt if use_daily_avg else month_end_mkt
-
     turnover = _safe_float(row.get("total_turnover_hkd"), 0.0)
     avg_daily_to = _safe_float(row.get("avg_daily_turnover_hkd"), 0.0)
-
-    # 抽样回测池采用日均成交额 >= 1000 万港元近似补充测试
-    supp_to_pass = (not blocked) and (avg_daily_to >= FALLBACK_SUPP_DAILY_TURNOVER_HKD)
+    supp_to_pass = avg_daily_to >= FALLBACK_SUPP_DAILY_TURNOVER_HKD
     vel_info = _check_velocity_pass(s_row, supp_turnover_pass=supp_to_pass)
-    v_pass = vel_info["effective_pass"]
-    v_ratio = vel_info["pass_ratio"]
-    v_faf_soft = vel_info["faf_soft"]
-    v_faf_active = vel_info.get("faf_soft_active", False)
-    v_type = vel_info["pass_type"]
-
     f_score = _calc_fundamental_score(s_row, is_18a_18c=is_18_special)
 
-    w_in = MODEL_CONFIG["in_weights"]
-    w_out = MODEL_CONFIG["out_weights"]
-    in_logit_scale = MODEL_CONFIG["in_logit_scale"]
-    out_logit_scale = MODEL_CONFIG["out_logit_scale"]
-    in_intercept = MODEL_CONFIG["in_logit_intercept"]
-    out_border_bias = MODEL_CONFIG["out_borderline_bias"]
-    out_border_sigma = MODEL_CONFIG["out_borderline_sigma"]
-    tanh_scale = MODEL_CONFIG["mkt_margin_tanh_scale"]
-    fund_sigma = MODEL_CONFIG["fund_borderline_sigma"]
-    sfc_legacy_in_pen = MODEL_CONFIG["sfc_legacy_in_penalty"]
-    sfc_legacy_out_boost = MODEL_CONFIG["sfc_legacy_out_boost"]
-    time_lock = MODEL_CONFIG["time_lock_max_scale"]  # 截算日 progress=1.0
-    progress = 1.0
-
-    reasons = []
-    if sfc_hard:
-        reasons.append("SFC股权高度集中(近24个月新公告)")
-    elif sfc_legacy:
-        reasons.append(f"历史SFC公告(满{sfc_age_m:.0f}月，降级软提示)")
-    if is_secondary:
-        reasons.append("二次上市(-S)")
-    if is_stapled:
-        reasons.append("合订证券(-SS)")
-    if severe_susp:
-        reasons.append(f"严重停牌({zero_vol_ratio*100:.0f}%)")
-    elif susp_risk:
-        reasons.append(f"停牌风险({zero_vol_ratio*100:.0f}%)")
-
-    if not in_ggt_before:
-        # 纳入预测
-        if blocked:
-            prob = 0.02
-            cat = "合规排雷(不予纳入)"
-        elif mkt <= 0:
-            prob = 0.01
-            cat = "暂不达标"
-            reasons.append("市值缺失")
-        elif is_wvr:
-            dur_ok, dur_msg = _check_wvr_listing_duration(row.get("list_date"), cutoff_dt)
-            lm_ok = mkt >= lm_threshold_hkd
-            if not dur_ok:
-                prob = 0.02
-                cat = "暂不达标(WVR上市未满期)"
-                reasons.append(dur_msg)
-            elif not lm_ok:
-                prob = 0.05
-                cat = "暂不达标(WVR未达大中型股)"
-                reasons.append("WVR未达大中型股门槛")
-            else:
-                raw_margin = (mkt - WVR_MIN_MKTCAP_HKD) / WVR_MIN_MKTCAP_HKD
-                s_mkt = math.tanh(raw_margin / tanh_scale)
-                to_ok = turnover >= WVR_MIN_TURNOVER_HKD
-                s_vel = 0.15 if (v_pass and to_ok) else (-0.20 if (to_ok and v_faf_active) else (-0.65 if (to_ok and v_faf_soft) else -1.0))
-                s_susp = _calc_suspension_subscore(zero_vol_ratio, for_exclusion=False)
-                fund_decay = math.exp(-((raw_margin / fund_sigma) ** 2)) * (1.0 - 0.4 * progress)
-                s_fund = ((f_score - 50.0) / 50.0) * fund_decay
-                sfc_pen = sfc_legacy_in_pen if sfc_legacy else 0.0
-                linear_score = (
-                    w_in["mktcap"] * s_mkt
-                    + w_in["velocity"] * s_vel
-                    + w_in["suspension"] * s_susp
-                    + w_in["fundamental"] * s_fund
-                )
-                prob = _sigmoid(in_logit_scale * time_lock * linear_score + in_intercept + sfc_pen)
-                if not to_ok:
-                    prob = min(prob, MODEL_CONFIG["cap_in_prob_wvr_low_to"])
-                    reasons.append(f"WVR成交额不足60亿({turnover/1e8:.1f}亿)")
-                if not v_pass:
-                    cap_v = MODEL_CONFIG["cap_in_prob_faf_soft_hi"] if v_faf_active else (MODEL_CONFIG["cap_in_prob_faf_soft_lo"] if v_faf_soft else MODEL_CONFIG["cap_in_prob_illiquid"])
-                    prob = min(prob, cap_v)
-                    reasons.append(v_type)
-                if severe_susp:
-                    prob = min(prob, MODEL_CONFIG["cap_in_prob_severe_susp"])
-                cat = "高概率新纳入(WVR)" if prob >= MODEL_CONFIG["high_in_prob_wvr"] else ("边缘博弈(冲击纳入)" if prob >= MODEL_CONFIG["borderline_in_prob"] else "暂不达标")
-        else:
-            raw_margin = (mkt - in_threshold_hkd) / in_threshold_hkd
-            s_mkt = math.tanh(raw_margin / tanh_scale)
-            s_vel = 0.15 if v_pass else (-0.20 if v_faf_active else (-0.65 if v_faf_soft else -1.0))
-            s_susp = _calc_suspension_subscore(zero_vol_ratio, for_exclusion=False)
-            fund_decay = math.exp(-((raw_margin / fund_sigma) ** 2)) * (1.0 - 0.4 * progress)
-            s_fund = ((f_score - 50.0) / 50.0) * fund_decay
-            below_50_me = month_end_mkt < GGT_SMALL_IN_MKTCAP_HKD
-            me_pen = -0.6 if below_50_me else 0.0
-            sfc_pen = sfc_legacy_in_pen if sfc_legacy else 0.0
-            linear_score = (
-                w_in["mktcap"] * s_mkt
-                + w_in["velocity"] * s_vel
-                + w_in["suspension"] * s_susp
-                + w_in["fundamental"] * s_fund
-            )
-            prob = _sigmoid(in_logit_scale * time_lock * linear_score + in_intercept + me_pen + sfc_pen)
-            if not v_pass:
-                cap_v = MODEL_CONFIG["cap_in_prob_faf_soft_hi"] if v_faf_active else (MODEL_CONFIG["cap_in_prob_faf_soft_lo"] if v_faf_soft else MODEL_CONFIG["cap_in_prob_illiquid"])
-                prob = min(prob, cap_v)
-                reasons.append(v_type)
-            if severe_susp:
-                prob = min(prob, MODEL_CONFIG["cap_in_prob_severe_susp"])
-            if mkt < in_threshold_hkd:
-                reasons.append(f"市值低于入围线({mkt/1e8:.1f}/{in_threshold_hkd/1e8:.1f}亿)")
-            elif v_pass and not susp_risk and not below_50_me:
-                reasons.append(f"市值与流动性达标({v_type})")
-            cat = "高概率新纳入" if prob >= MODEL_CONFIG["high_in_prob"] else ("边缘博弈(冲击纳入)" if prob >= MODEL_CONFIG["borderline_in_prob"] else "暂不达标")
-    else:
-        # 调出预测
-        if blocked:
-            prob = 0.90
-            cat = "高概率调出(合规风险)"
-        elif is_ah and not severe_susp:
-            prob = 0.02
-            cat = "安全保留(A+H豁免)"
-            reasons.append("A+H豁免")
-        else:
-            raw_margin_out = (out_threshold_hkd - mkt) / out_threshold_hkd
-            s_mkt_out = math.tanh(raw_margin_out / tanh_scale)
-            s_vel_out = -0.15 if v_pass else (0.15 if v_faf_active else (0.45 if v_faf_soft else 1.0))
-            s_susp_out = _calc_suspension_subscore(zero_vol_ratio, for_exclusion=True)
-            fund_decay = math.exp(-((raw_margin_out / fund_sigma) ** 2)) * (1.0 - 0.4 * progress)
-            s_fund_out = -((f_score - 50.0) / 50.0) * fund_decay
-            hard_below_40 = month_end_mkt < GGT_SMALL_OUT_MKTCAP_HKD
-            hard_40_boost = (
-                1.0 + 0.5 * math.tanh((GGT_SMALL_OUT_MKTCAP_HKD - month_end_mkt) / 5e8)
-                if hard_below_40
-                else 0.0
-            )
-            border_bias = out_border_bias * math.exp(-((raw_margin_out / out_border_sigma) ** 2))
-            sfc_boost = sfc_legacy_out_boost if sfc_legacy else 0.0
-            linear_score = (
-                w_out["mktcap"] * s_mkt_out
-                + w_out["velocity"] * s_vel_out
-                + w_out["suspension"] * s_susp_out
-                + w_out["fundamental"] * s_fund_out
-            )
-            prob = _sigmoid(out_logit_scale * time_lock * linear_score + border_bias + hard_40_boost + sfc_boost)
-            if severe_susp:
-                prob = max(prob, MODEL_CONFIG["floor_out_prob_severe_susp"])
-            elif (not v_pass) and (not v_faf_soft) and (v_ratio < 0.5):
-                prob = max(prob, MODEL_CONFIG["floor_out_prob_illiquid"])
-            if hard_below_40:
-                reasons.append(f"月末均市值<40亿({month_end_mkt/1e8:.1f}亿)")
-            elif mkt < out_threshold_hkd:
-                reasons.append(f"市值<保留线({mkt/1e8:.1f}/{out_threshold_hkd/1e8:.1f}亿)")
-            if not v_pass:
-                reasons.append(v_type)
-            if not reasons:
-                reasons.append("市值与流动性安全")
-            cat = "高概率调出" if prob >= MODEL_CONFIG["high_out_prob"] else ("边缘博弈(调出预警)" if prob >= MODEL_CONFIG["borderline_out_prob"] else "安全保留")
-
+    res = score_stock_row(
+        in_ggt=in_ggt_before,
+        mkt=mkt,
+        month_end_mkt=month_end_mkt,
+        in_threshold_hkd=in_threshold_hkd,
+        out_threshold_hkd=out_threshold_hkd,
+        lm_threshold_hkd=lm_threshold_hkd,
+        is_full_market=False,
+        cum_mkt_pct=1.0,
+        is_wvr=is_wvr,
+        is_ah=is_ah,
+        is_18_special=is_18_special,
+        is_secondary=is_secondary,
+        is_stapled=is_stapled,
+        sfc_tier=sfc_tier,
+        sfc_age_m=sfc_age_m,
+        curr_susp=False,
+        days_gap=np.nan,
+        last_trade_date_str="",
+        zero_vol_ratio=zero_vol_ratio,
+        susp_risk=susp_risk,
+        severe_susp=severe_susp,
+        vel_info=vel_info,
+        turnover=turnover,
+        f_score=f_score,
+        list_date_val=row.get("list_date"),
+        cutoff_dt=cutoff_dt,
+        progress=1.0,
+        mom_delta=0.0,
+        sec_type=str(row.get("sec_type", "") or ""),
+        issued_shares_total=_safe_float(row.get("issued_shares_total"), 0.0),
+        issued_shares_hk=_safe_float(row.get("issued_shares_hk"), 0.0),
+        is_ah_st=is_ah_st,
+        is_pf_issue=is_pf_issue,
+    )
+    prob = float(res["out_prob"]) if in_ggt_before else float(res["in_prob"])
     return {
-        "pred_prob": round(float(prob), 6),
-        "pred_category": cat,
+        "pred_prob": round(prob, 6),
+        "pred_category": res["action"],
         "mktcap_yi": round(mkt / 1e8, 2),
         "month_end_mktcap_yi": round(month_end_mkt / 1e8, 2),
-        "velocity_pass": v_pass,
-        "velocity_pass_type": v_type,
+        "velocity_pass": vel_info["effective_pass"],
+        "velocity_pass_type": vel_info["pass_type"],
         "fundamental_score": f_score,
-        "pred_reason": "；".join(reasons),
+        "pred_reason": res["reason"],
     }
 
-
-# ==================== 误差与概率校准指标计算 ====================
 
 def _calc_auc_roc(y_true: np.ndarray, y_prob: np.ndarray) -> float:
     """精确计算 AUC-ROC（基于秩和 / Mann-Whitney U，处理并列值）。"""
@@ -787,6 +662,7 @@ def run_backtest(workers: int = 8) -> pd.DataFrame:
             row_in["sfc_hard_block_pit"] = sfc_hard_pit
             row_in["sfc_legacy_warn_pit"] = sfc_legacy_pit
             row_in["sfc_age_months_pit"] = sfc_age_pit
+            row_in["sfc_tier_pit"] = sfc_tier_pit
             row_in["name_display"] = meta.get("name_cn") or meta.get("name_cn_ggt") or meta.get("name_en") or s
 
             pred = _score_single_stock_pit(
