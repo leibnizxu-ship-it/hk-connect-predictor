@@ -383,6 +383,15 @@ def _build_quarterly_payload() -> tuple[dict, dict] | tuple[None, None]:
     return {"meta": meta, "latest_items": latest_items, "periods": periods_10, "stars": star_items}, meta
 
 
+# 各期「公告披露日」与「调整生效日」不同的情况：
+# 来源为深交所/上交所《关于深港通下的港股通标的证券名单调整的公告》的发布时间（落款日）。
+# 其余各期公告均在生效日当天发布，披露日与生效日相同。
+HISTORY_DISCLOSURE_DATE_OVERRIDES = {
+    "2024_0630": ("2024-09-09", "2024-09-10"),  # 公告 2024-09-09，2024-09-10 生效
+    "2025_1231": ("2026-03-06", "2026-03-09"),  # 公告 2026-03-06，2026-03-09 生效
+}
+
+
 def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
     """近三年全部披露日的入通预测战绩；逐期带实际入通、漏报 FN、误报 FP 明细。"""
     semi_x = _latest_excel("港股通模型五年回测误差报告_优化后")
@@ -410,9 +419,12 @@ def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
         df["_eff"] = pd.to_datetime(df["effective_date"], errors="coerce")
         df = df[df["_eff"].notna()]
         for rv, g in df.groupby("review_label", sort=False):
+            rv_s = _clean_str(rv, "")
             eff = g["_eff"].iloc[0].strftime("%Y-%m-%d")
             eff_d = g["_eff"].iloc[0].date()
-            if eff_d < start or eff_d > end:
+            notice = HISTORY_DISCLOSURE_DATE_OVERRIDES.get(rv_s, (eff, eff))[0]
+            notice_d = date.fromisoformat(notice)
+            if notice_d < start or notice_d > end:
                 continue
             y = g["y_true"].apply(lambda v: 1 if _clean_int(v, 0) == 1 else 0)
             p = g[pred_col].apply(lambda v: 1 if _clean_int(v, 0) == 1 else 0)
@@ -421,7 +433,6 @@ def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
             fn = int(((y == 1) & (p == 0)).sum())
             tn = int(((y == 0) & (p == 0)).sum())
             n = int(len(g))
-            rv_s = _clean_str(rv, "")
             label = (f"{rv_s} 半年大考" if kind == "semi"
                      else f"{rv_s} {'Q1' if rv_s.endswith('0331') else 'Q3'} 季度快通")
 
@@ -454,7 +465,9 @@ def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
                 "kind": kind,
                 "kindLabel": kind_label,
                 "review": rv_s,
-                "date": eff,
+                "date": notice,                 # 公告披露日（交易所公告发布时间）
+                "disclosure_date": notice,
+                "effective_date": eff,          # 名单调整生效日
                 "label": label,
                 "stats": {
                     "n": n, "actual": tp + fn, "pred": tp + fp,
@@ -504,7 +517,7 @@ def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
             "dates_n": len({p["date"] for p in periods}),
         },
         "summary": summary,
-        "note": "按各期披露日归档；入通预测口径。误报 FP = 预测入通但实际未入；漏报 FN = 实际入通但预测未入。",
+        "note": "按各期公告披露日归档（交易所名单调整公告发布时间；除 2024_0630、2025_1231 外均与生效日同日）；入通预测口径。误报 FP = 预测入通但实际未入；漏报 FN = 实际入通但预测未入。",
     }
     return {"meta": meta, "periods": periods}, meta
 
