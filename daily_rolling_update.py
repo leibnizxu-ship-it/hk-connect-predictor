@@ -84,14 +84,23 @@ def main() -> None:
             fetched = pd.to_datetime(
                 pd.read_csv(metrics_csv, usecols=["fetched_at"], dtype=str)["fetched_at"],
                 errors="coerce",
-            ).dropna()
-            latest_fetch = fetched.max().date() if not fetched.empty else None
-            if latest_fetch != today:
+            )
+            fetched_today = int((fetched.dt.date == today).sum())
+            coverage = fetched_today / max(1, len(fetched))
+            latest_fetch = fetched.max().date() if fetched.notna().any() else None
+            # 不能只看 max(fetched_at)：单股查询/部分刷新也会把最大值刷成今日，但 99% 仍是旧缓存。
+            # 全市场每日刷新要求至少 90% 标的的 fetched_at 为今日（允许极少数抓取失败）。
+            if latest_fetch != today or coverage < 0.90:
                 raise SystemExit(
-                    f"[FATAL] {rev} 底表未刷新到今日（最新 fetched_at={latest_fetch or '—'}，今日={today}），"
+                    f"[FATAL] {rev} 底表未全市场刷新到今日"
+                    f"（fetched_at 今日占比 {fetched_today}/{len(fetched)} = {coverage:.1%}，"
+                    f"最新 fetched_at={latest_fetch or '—'}，今日={today}），"
                     "拒绝导出陈旧快照；请查看上方失败步骤日志"
                 )
-            print(f"[CHECK] {rev} 底表新鲜度通过：fetched_at 最新 {latest_fetch}", flush=True)
+            print(
+                f"[CHECK] {rev} 底表新鲜度通过：fetched_at 今日覆盖 {fetched_today}/{len(fetched)} = {coverage:.1%}",
+                flush=True,
+            )
 
     # 3. 导出未来 4 个入通日（2 半年大考 + 2 季度快通）+ 历史 10 期基准 + index.json
     print("\n[STEP] 原子导出全年四季滚动 JSON 快照", flush=True)
