@@ -383,6 +383,132 @@ def _build_quarterly_payload() -> tuple[dict, dict] | tuple[None, None]:
     return {"meta": meta, "latest_items": latest_items, "periods": periods_10, "stars": star_items}, meta
 
 
+def _build_history_payload(cur_day: date) -> tuple[dict | None, dict | None]:
+    """近三年全部披露日（按各期生效日）的入通预测战绩；逐期带实际入通、漏报 FN、误报 FP 明细。"""
+    semi_x = _latest_excel("港股通模型五年回测误差报告_优化后")
+    q_x = _latest_excel("港股通331与930季度快速纳入回测与阈值优化报告")
+    if semi_x is None or q_x is None:
+        return None, None
+    try:
+        semi = pd.read_excel(semi_x, sheet_name="五年全量回测明细", dtype={"symbol": str})
+        qtr = pd.read_excel(q_x, sheet_name="10期全量候选打分明细", dtype={"symbol": str})
+    except Exception as e:
+        print(f"[WARN] 历史战绩读取失败，跳过：{e}")
+        return None, None
+
+    start = (pd.Timestamp(cur_day) - pd.DateOffset(years=3)).date()
+    end = cur_day
+
+    def _code(v) -> str:
+        s = _clean_str(v, "")
+        if s.endswith(".0"):
+            s = s[:-2]
+        return s.zfill(5) if s.isdigit() else s
+
+    def _collect(df, name_col, pred_col, kind, kind_label, periods):
+        df = df.copy()
+        df["_eff"] = pd.to_datetime(df["effective_date"], errors="coerce")
+        df = df[df["_eff"].notna()]
+        for rv, g in df.groupby("review_label", sort=False):
+            eff = g["_eff"].iloc[0].strftime("%Y-%m-%d")
+            eff_d = g["_eff"].iloc[0].date()
+            if eff_d < start or eff_d > end:
+                continue
+            y = g["y_true"].apply(lambda v: 1 if _clean_int(v, 0) == 1 else 0)
+            p = g[pred_col].apply(lambda v: 1 if _clean_int(v, 0) == 1 else 0)
+            tp = int(((y == 1) & (p == 1)).sum())
+            fp = int(((y == 0) & (p == 1)).sum())
+            fn = int(((y == 1) & (p == 0)).sum())
+            tn = int(((y == 0) & (p == 0)).sum())
+            n = int(len(g))
+            rv_s = _clean_str(rv, "")
+            label = (f"{rv_s} 半年大考" if kind == "semi"
+                     else f"{rv_s} {'Q1' if rv_s.endswith('0331') else 'Q3'} 季度快通")
+
+            def _item(row, with_reason=False):
+                prob = _clean_num(row.get("pred_prob"), 4, 0.0)
+                prob = float(prob or 0.0)
+                it = {
+                    "code": _code(row.get("symbol")),
+                    "name": _clean_str(row.get(name_col), "") or _code(row.get("symbol")),
+                    "prob": round(prob * 100.0 if prob <= 1.0 else prob, 1),
+                    "cat": _clean_str(row.get("pred_category"), ""),
+                }
+                if with_reason:
+                    it["reason"] = _clean_str(row.get("pred_reason"), "")[:90]
+                return it
+
+            added = []
+            for i, row in g[y == 1].iterrows():
+                hit = int(p.loc[i]) == 1
+                it = _item(row, with_reason=not hit)
+                it["hit"] = hit
+                added.append(it)
+            added.sort(key=lambda x: (1 if x["hit"] else 0, -x["prob"]))
+            fp_items = []
+            for i, row in g[(y == 0) & (p == 1)].iterrows():
+                fp_items.append(_item(row, with_reason=True))
+            fp_items.sort(key=lambda x: -x["prob"])
+            periods.append({
+                "id": f"{kind}_{rv_s}",
+                "kind": kind,
+                "kindLabel": kind_label,
+                "review": rv_s,
+                "date": eff,
+                "label": label,
+                "stats": {
+                    "n": n, "actual": tp + fn, "pred": tp + fp,
+                    "tp": tp, "fp": fp, "fn": fn, "tn": tn,
+                    "acc": round((tp + tn) / n * 100.0, 1) if n else 0.0,
+                    "precision": round(tp / (tp + fp) * 100.0, 1) if (tp + fp) else 0.0,
+                    "recall": round(tp / (tp + fn) * 100.0, 1) if (tp + fn) else 0.0,
+                    "errors": fp + fn,
+                },
+                "added": added,
+                "fp": fp_items,
+            })
+
+    periods: list[dict] = []
+    # 半年度：同一报告含「纳入预测 / 调出预测」两任务，历史战绩统一按入通预测口径。
+    if "task" in semi.columns:
+        semi = semi[semi["task"] == "纳入预测"]
+    _collect(semi, "name", "pred_label_50", "semi", "半年大考", periods)
+    _collect(qtr, "name_cn", "pred_label", "quarterly", "季度快通", periods)
+    if not periods:
+        return None, None
+
+    periods.sort(key=lambda x: (x["date"], x["review"]), reverse=True)
+    keys = ("n", "actual", "pred", "tp", "fp", "fn", "tn")
+    tot = {k: sum(p["stats"][k] for p in periods) for k in keys}
+    n_all = tot["n"]
+    summary = {
+        **tot,
+        "acc": round((tot["tp"] + tot["tn"]) / n_all * 100.0, 1) if n_all else 0.0,
+        "precision": round(tot["tp"] / (tot["tp"] + tot["fp"]) * 100.0, 1) if (tot["tp"] + tot["fp"]) else 0.0,
+        "recall": round(tot["tp"] / (tot["tp"] + tot["fn"]) * 100.0, 1) if (tot["tp"] + tot["fn"]) else 0.0,
+        "errors_n": tot["fp"] + tot["fn"],
+    }
+    meta = {
+        "review": "history",
+        "engine": "history",
+        "label": "历史战绩（近三年）",
+        "window_years": 3,
+        "from": start.isoformat(),
+        "to": end.isoformat(),
+        "counts": {
+            "periods_n": len(periods),
+            "semi_n": sum(1 for p in periods if p["kind"] == "semi"),
+            "quarterly_n": sum(1 for p in periods if p["kind"] == "quarterly"),
+            "actual_n": tot["actual"],
+            "errors_n": summary["errors_n"],
+            "dates_n": len({p["date"] for p in periods}),
+        },
+        "summary": summary,
+        "note": "按各期生效/披露日归档；入通预测口径。误报 FP = 预测入通但实际未入；漏报 FN = 实际入通但预测未入。",
+    }
+    return {"meta": meta, "periods": periods}, meta
+
+
 def _estimate_live_lm_cut_yi(semi_reviews: list[str], fallback_yi: float = 189.96) -> tuple[float, str]:
     """基于最新全市场半年期 metrics 动态测算恒生综指大中型股（~90% 全市场累计市值 ≈ 95% 综指）参考门槛（亿港元）。"""
     for rev in semi_reviews:
@@ -641,12 +767,32 @@ def export_all(
                 "id": "quarterly",
                 "file": qp.name,
                 "engine": "quarterly",
+                "hidden": True,
                 "label": "历史 5 年 10 期季度快通战绩（331 / 930 回测）",
                 "status": "history",
                 "status_cn": "历史战绩",
                 "window_open": True,
                 "lm_cut_yi": q_hist_meta["lm_cut_yi"],
                 "counts": q_hist_meta["counts"],
+            }
+        )
+
+    hist_payload, hist_meta = _build_history_payload(cur_day)
+    if hist_payload is not None:
+        hp = out_dir / "history.json"
+        hbytes = _atomic_write_json(hp, hist_payload)
+        assert hbytes < MAX_FILE_BYTES, f"{hp.name} 体积超限: {hbytes} bytes >= {MAX_FILE_BYTES}"
+        print(f"[OK] {hp.name}: {hbytes/1024:.1f} KB (periods={len(hist_payload['periods'])}, dates={hist_meta['counts']['dates_n']})")
+        reviews_index.append(
+            {
+                "id": "history",
+                "file": hp.name,
+                "engine": "history",
+                "label": "历史战绩（近三年 · 全部披露日）",
+                "status": "history",
+                "status_cn": "近三年",
+                "window_open": True,
+                "counts": hist_meta["counts"],
             }
         )
 
