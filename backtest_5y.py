@@ -62,7 +62,9 @@ HIST_5Y_DIR = BACKTEST_DIR / "hist_5y"
 HIST_5Y_DIR.mkdir(parents=True, exist_ok=True)
 
 GROUND_TRUTH_CSV = BACKTEST_DIR / "ground_truth_5y.csv"
-THRESHOLDS_CSV = BACKTEST_DIR / "historical_thresholds_5y.csv"
+# 3A：经复测采纳的 2024_1231 重校准线（其余 9 期沿用原线；完整官方校准表在 historical_thresholds_5y_calibrated.csv 仅作审计）
+THRESHOLDS_CSV = BACKTEST_DIR / "historical_thresholds_5y_final.csv"
+SHARE_OVERRIDES_CSV = BACKTEST_DIR / "share_overrides_5y.csv"
 ALL_ADJUSTMENTS_CSV = BACKTEST_DIR / "ggt_adjustments_all.csv"
 FAF_SNAPSHOT_CSV = BACKTEST_DIR / "faf_snapshot_5y.csv"
 SNAP_5Y_CSV = BACKTEST_DIR / "snapshot_5y.csv"
@@ -365,6 +367,7 @@ def _score_single_stock_pit(
         is_foreign_excluded=sym in FOREIGN_GGT_EXCLUDED,
         turnover_183d=_safe_float(row.get("turnover_183d_hkd"), np.nan),
         review_effective_dt=pd.to_datetime(row.get("effective_date"), errors="coerce"),
+        symbol=sym,
     )
     prob = float(res["out_prob"]) if in_ggt_before else float(res["in_prob"])
     return {
@@ -588,6 +591,17 @@ def run_backtest(workers: int = 8) -> pd.DataFrame:
         else:
             faf_map[r.symbol] = (val, True, "estimated_faf(当前快照近似历史)")
 
+    # 3C：2024_1231 新股 02586 多点数智使用 2024-12 月报表点时股本（886,690,124），
+    # 修正回测快照用 2026 年股本回填导致的历史市值低估。
+    share_overrides: dict[tuple[str, str], float] = {}
+    if SHARE_OVERRIDES_CSV.exists():
+        ov_df = pd.read_csv(SHARE_OVERRIDES_CSV, dtype={"symbol": str, "review_label": str})
+        for r in ov_df.itertuples(index=False):
+            try:
+                share_overrides[(str(r.symbol).zfill(5), str(r.review_label))] = float(r.hk_shares)
+            except (TypeError, ValueError):
+                continue
+
     # 构建每只股票在各期的真实动作字典 {(symbol, review_label): "ADD" | "REMOVE"}
     action_map: dict[tuple[str, str], str] = {}
     for _, r in gt.iterrows():
@@ -668,6 +682,10 @@ def run_backtest(workers: int = 8) -> pd.DataFrame:
             hk_shares = _safe_float(meta.get("issued_shares_hk"), np.nan)
             if math.isnan(hk_shares) or hk_shares <= 0:
                 hk_shares = _safe_float(meta.get("issued_shares_total"), np.nan)
+            share_override_applied = False
+            if (s, lbl) in share_overrides and share_overrides[(s, lbl)] > 0:
+                hk_shares = share_overrides[(s, lbl)]
+                share_override_applied = True
 
             if df_h is None or math.isnan(hk_shares) or hk_shares <= 0:
                 if act is not None:
@@ -743,6 +761,7 @@ def run_backtest(workers: int = 8) -> pd.DataFrame:
                     "faf_used": round(faf_val, 2),
                     "faf_ok": faf_ok_flag,
                     "faf_source": faf_src,
+                    "share_override": share_override_applied,
                 }
             )
 
@@ -830,8 +849,8 @@ def run_backtest(workers: int = 8) -> pd.DataFrame:
         [
             {"说明项": "回测时间范围", "内容": f"{period_labels[0]} ~ {period_labels[-1]}（共 10 期半年度定期调整，生效日 2022-03 至 2026-09）"},
             {"说明项": "真实标注来源", "内容": "深交所官方《港股通标的证券调整》报表接口（SZSE_SGT_GGTBDTZ），共 518 条真值（ADD 299 / REMOVE 219）"},
-            {"说明项": "防前视偏差措施", "内容": "1) 逐期切片 [start_date, end_date] 日线；2) list_date <= cutoff_date 过滤未上市股；3) sfc_ann_date <= cutoff_date 过滤未来股权集中公告；4) 2024_1231 前用月末均值、起用非停牌日均市值；5) 以全量港股通调整事件表（含季度/临时调出）从当前在池状态逆序回放到各期截止日，重建考察前在池状态；6) 换手率按 FAF 调整（用当前 estimated_faf 快照近似历史时点值，faf_ok=False/缺失按 1.0 并在明细 faf_source 标注）；7) 外国公司按 2023-03-13 生效日 + 港股通排除名单（01913、00486）硬闸门；WVR 用考察前 183 日成交额核验 60 亿硬条件"},
-            {"说明项": "静态快照偏差说明", "内容": "免费公开接口缺乏历史时点总股本与历史财报快照，本回测使用当前已发行港股股本与最新财报快照。基本面权重仅 5%-6% 且在远离门槛时高斯衰减至 0，影响极小；但历史配股/供股/拆合股/H股全流通导致的股本变化会直接影响历史市值估算，是部分 FP/FN 的主要来源。"},
+            {"说明项": "防前视偏差措施", "内容": "1) 逐期切片 [start_date, end_date] 日线；2) list_date <= cutoff_date 过滤未上市股；3) sfc_ann_date <= cutoff_date 过滤未来股权集中公告；4) 2024_1231 前用月末均值、起用非停牌日均市值；5) 以全量港股通调整事件表（含季度/临时调出）从当前在池状态逆序回放到各期截止日，重建考察前在池状态；6) 换手率按 FAF 调整（用当前 estimated_faf 快照近似历史时点值，faf_ok=False/缺失按 1.0 并在明细 faf_source 标注）；7) 外国公司按 2023-03-13 生效日 + 港股通排除名单（01913、00486）硬闸门；WVR 用考察前 183 日成交额核验 60 亿硬条件；8) 历史二次上市(-S/-SW)转主要上市按审查生效日硬闸门（09888、09988、02057、09999、09626，转换生效日前 in_prob=0.02）；9) 5A 高概率档单调上限校准 q=min(p,0.90)，仅校准展示概率、不改变 0.5 命中判定；10) 2024_1231 恒指 94% 线按官方 HSCI 加入名单/LiveReport 重校准为 59.76 亿（原 74.5 为下一期门槛误回填）；02586 多点数智 2024_1231 使用 2024-12 月报表点时股本 886,690,124 股（share_override=True）。"},
+            {"说明项": "静态快照偏差说明", "内容": "免费公开接口缺乏历史时点总股本与历史财报快照，本回测除 2024_1231 的 02586 多点数智使用点时股本修正外，使用当前已发行港股股本与最新财报快照。基本面权重仅 5%-6% 且在远离门槛时高斯衰减至 0，影响极小；但历史配股/供股/拆合股/H股全流通导致的股本变化会直接影响历史市值估算，是部分 FP/FN 的主要来源。"},
             {"说明项": "动态门槛 MAE/MAPE 结论", "内容": f"静态兜底线(92/59亿)跨周期 MAE 达 {static_in_mae:.1f}/{static_out_mae:.1f}亿 (MAPE {static_in_mape:.1f}%/{static_out_mape:.1f}%)；上期滚动基线 MAE 降至 {roll_in_mae:.1f}/{roll_out_mae:.1f}亿 (MAPE {roll_in_mape:.1f}%/{roll_out_mape:.1f}%)，印证全市场动态 94%/96% 测算的必要性。"},
         ]
     )

@@ -45,6 +45,7 @@ from config import (
     GGT_SMALL_IN_MKTCAP_HKD,
     GGT_SMALL_OUT_MKTCAP_HKD,
     HSCI_MKTCAP_BASIS,
+    HISTORICAL_SECONDARY_UNTIL,
     HISTORICAL_THRESHOLD_BANDS,
     HSCI_IN_COVERAGE,
     HSCI_LARGE_MID_COVERAGE,
@@ -422,6 +423,17 @@ def _calc_suspension_subscore(zero_vol_ratio: float, for_exclusion: bool) -> flo
     return mag if for_exclusion else -mag
 
 
+def _apply_prob_cap(prob: float, cap: float | None) -> float:
+    """5A 高概率档单调上限校准：q = min(p, cap)。
+
+    只校准展示/返回概率，不参与 0.5 命中判定与 action 分类（cap 高于各档位阈值）。
+    该映射单调不减，且对 cap>=0.5 保持 q(p)>=0.5 当且仅当 p>=0.5。
+    """
+    if cap is None:
+        return float(prob)
+    return float(min(float(prob), float(cap)))
+
+
 def score_stock_row(
     *,
     in_ggt: bool,
@@ -461,6 +473,7 @@ def score_stock_row(
     is_foreign_excluded: bool = False,
     turnover_183d: float | None = None,
     review_effective_dt: pd.Timestamp | None = None,
+    symbol: str = "",
 ) -> dict:
     """
     单只股票统一打分核心函数（供 predict_connect.py 与回测脚本共用，杜绝口径漂移）。
@@ -485,9 +498,30 @@ def score_stock_row(
     blocked = sfc_hard or is_secondary or is_stapled or is_pf_issue
     foreign_effective_dt = pd.to_datetime(FOREIGN_CONNECT_EFFECTIVE_DATE)
     foreign_ref_dt = review_effective_dt if review_effective_dt is not None else cutoff_dt
+    review_ref_dt = foreign_ref_dt
     foreign_block = is_foreign_main_listed and (
         foreign_ref_dt < foreign_effective_dt or is_foreign_excluded
     )
+    # 历史二次上市（-S/-SW）转双重主要上市的时点资格闸门：
+    # 以审查生效日（与 2A 外国闸门同一 review_ref_dt 口径）早于转换生效日 => 尚未转主要上市，不可纳入；
+    # 转换生效日当天起放行。仅作用于非现行港股通（纳入预测）分支，不改变调出预测逻辑。
+    sym_key = str(symbol).zfill(5) if symbol not in (None, "") else ""
+    secondary_until_raw = HISTORICAL_SECONDARY_UNTIL.get(sym_key) if sym_key else None
+    secondary_hist_block = False
+    secondary_until_txt = ""
+    if secondary_until_raw and not in_ggt:
+        secondary_until_dt = pd.to_datetime(secondary_until_raw, errors="coerce")
+        secondary_until_txt = (
+            secondary_until_dt.strftime("%Y-%m-%d")
+            if pd.notna(secondary_until_dt)
+            else str(secondary_until_raw)
+        )
+        if (
+            pd.notna(secondary_until_dt)
+            and pd.notna(review_ref_dt)
+            and pd.to_datetime(review_ref_dt) < secondary_until_dt
+        ):
+            secondary_hist_block = True
 
     v_pass = bool(vel_info.get("effective_pass", False))
     v_ratio = float(vel_info.get("pass_ratio", 0.0))
@@ -510,6 +544,10 @@ def score_stock_row(
 
     if is_secondary:
         reasons.append("二次上市(-S)暂不纳入")
+    if secondary_hist_block:
+        reasons.append(
+            f"二次上市(-S)暂不纳入(尚未转主要上市，转换生效日{secondary_until_txt})"
+        )
     if is_stapled:
         reasons.append("合订证券(-SS)暂不纳入")
     if is_pf_issue:
@@ -541,7 +579,10 @@ def score_stock_row(
 
     if not in_ggt:
         # ==================== 非现行港股通：预测“纳入概率” ====================
-        if foreign_block:
+        if secondary_hist_block:
+            in_prob = 0.02
+            action = "合规排雷(二次上市(-S)暂不纳入)"
+        elif foreign_block:
             in_prob = 0.02
             action = "合规排雷(外国公司资格未纳入港股通)"
         elif blocked or curr_susp:
@@ -708,7 +749,12 @@ def score_stock_row(
             else:
                 action = "暂不达标"
 
-        return {"in_prob": in_prob, "out_prob": 0.0, "action": action, "reason": "；".join(reasons)}
+        return {
+            "in_prob": _apply_prob_cap(in_prob, MODEL_CONFIG.get("in_prob_cap")),
+            "out_prob": 0.0,
+            "action": action,
+            "reason": "；".join(reasons),
+        }
 
     # ==================== 现行港股通：预测“调出概率” ====================
     if blocked:
@@ -798,7 +844,12 @@ def score_stock_row(
         else:
             action = "安全保留"
 
-    return {"in_prob": 0.0, "out_prob": out_prob, "action": action, "reason": "；".join(reasons)}
+    return {
+        "in_prob": 0.0,
+        "out_prob": _apply_prob_cap(out_prob, MODEL_CONFIG.get("out_prob_cap")),
+        "action": action,
+        "reason": "；".join(reasons),
+    }
 
 
 def _load_turnover_183d(review_label: str, sym: str, cutoff_dt: pd.Timestamp) -> float | None:
@@ -1141,6 +1192,8 @@ def run_prediction(review_key: str = DEFAULT_REVIEW) -> pd.DataFrame:
             is_foreign_main_listed=is_foreign_main_listed,
             is_foreign_excluded=is_foreign_excluded,
             turnover_183d=turnover_183d,
+            review_effective_dt=cutoff_dt,
+            symbol=sym,
         )
         in_prob_list.append(round(scored["in_prob"] * 100, 1))
         out_prob_list.append(round(scored["out_prob"] * 100, 1))
