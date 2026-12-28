@@ -39,6 +39,8 @@ from config import (
     FALLBACK_HSCI_LM_MKTCAP_HKD,
     FALLBACK_HSCI_OUT_MKTCAP_HKD,
     FALLBACK_SUPP_DAILY_TURNOVER_HKD,
+    FOREIGN_CONNECT_EFFECTIVE_DATE,
+    FOREIGN_GGT_EXCLUDED,
     FULL_MARKET_MIN_SAMPLES,
     GGT_SMALL_IN_MKTCAP_HKD,
     GGT_SMALL_OUT_MKTCAP_HKD,
@@ -47,6 +49,7 @@ from config import (
     HSCI_IN_COVERAGE,
     HSCI_LARGE_MID_COVERAGE,
     HSCI_OUT_COVERAGE,
+    KNOWN_FOREIGN_MAIN_LISTED,
     MODEL_CONFIG,
     OUTPUT_DIR,
     RAW_DIR,
@@ -454,6 +457,10 @@ def score_stock_row(
     issued_shares_hk: float = 0.0,
     is_ah_st: bool = False,
     is_pf_issue: bool = False,
+    is_foreign_main_listed: bool = False,
+    is_foreign_excluded: bool = False,
+    turnover_183d: float | None = None,
+    review_effective_dt: pd.Timestamp | None = None,
 ) -> dict:
     """
     单只股票统一打分核心函数（供 predict_connect.py 与回测脚本共用，杜绝口径漂移）。
@@ -476,6 +483,11 @@ def score_stock_row(
     sfc_mid = sfc_tier == "mid"
     sfc_legacy = sfc_tier == "legacy"
     blocked = sfc_hard or is_secondary or is_stapled or is_pf_issue
+    foreign_effective_dt = pd.to_datetime(FOREIGN_CONNECT_EFFECTIVE_DATE)
+    foreign_ref_dt = review_effective_dt if review_effective_dt is not None else cutoff_dt
+    foreign_block = is_foreign_main_listed and (
+        foreign_ref_dt < foreign_effective_dt or is_foreign_excluded
+    )
 
     v_pass = bool(vel_info.get("effective_pass", False))
     v_ratio = float(vel_info.get("pass_ratio", 0.0))
@@ -521,9 +533,18 @@ def score_stock_row(
         else (MODEL_CONFIG["sfc_legacy_out_boost"] if sfc_legacy else 0.0)
     )
 
+    if is_foreign_main_listed:
+        if foreign_ref_dt < foreign_effective_dt:
+            reasons.append(f"{FOREIGN_CONNECT_EFFECTIVE_DATE}前外国公司未纳入港股通")
+        elif is_foreign_excluded:
+            reasons.append("外国公司税务/资格未纳入港股通")
+
     if not in_ggt:
         # ==================== 非现行港股通：预测“纳入概率” ====================
-        if blocked or curr_susp:
+        if foreign_block:
+            in_prob = 0.02
+            action = "合规排雷(外国公司资格未纳入港股通)"
+        elif blocked or curr_susp:
             in_prob = 0.02
             if is_pf_issue and not (sfc_hard or is_secondary or is_stapled):
                 action = "合规排雷(公众持股不足-PF)"
@@ -552,7 +573,12 @@ def score_stock_row(
                 raw_margin = (mkt - WVR_MIN_MKTCAP_HKD) / WVR_MIN_MKTCAP_HKD
                 eff_margin = raw_margin + mom_delta
                 s_mkt = math.tanh(eff_margin / tanh_scale)
-                to_ok = turnover >= WVR_MIN_TURNOVER_HKD
+                wvr_turnover = (
+                    float(turnover_183d)
+                    if turnover_183d is not None and not (isinstance(turnover_183d, float) and math.isnan(turnover_183d))
+                    else turnover
+                )
+                to_ok = wvr_turnover >= WVR_MIN_TURNOVER_HKD
 
                 if v_pass and to_ok:
                     s_vel = 0.15
@@ -579,10 +605,18 @@ def score_stock_row(
 
                 if not to_ok:
                     in_prob = min(in_prob, MODEL_CONFIG["cap_in_prob_wvr_low_to"])
-                    reasons.append(f"WVR成交额不足60亿(当前{turnover/1e8:.1f}亿)")
+                    reasons.append(f"WVR 183日成交额不足60亿(当前{wvr_turnover/1e8:.1f}亿)")
                 if not v_pass:
+                    wvr_hard_met = (
+                        dur_ok and lm_ok and to_ok and (mkt >= WVR_MIN_MKTCAP_HKD) and not severe_susp
+                    )
                     if v_supp_weak:
-                        in_prob = min(in_prob, MODEL_CONFIG["cap_in_prob_supp_weak"])
+                        weak_cap = (
+                            MODEL_CONFIG["cap_in_prob_wvr_weak_met"]
+                            if wvr_hard_met
+                            else MODEL_CONFIG["cap_in_prob_supp_weak"]
+                        )
+                        in_prob = min(in_prob, weak_cap)
                         reasons.append("成交额达标但换手达标月数<50%(弱参考)")
                     elif v_faf_active:
                         in_prob = min(in_prob, MODEL_CONFIG["cap_in_prob_faf_soft_hi"])
@@ -765,6 +799,27 @@ def score_stock_row(
             action = "安全保留"
 
     return {"in_prob": 0.0, "out_prob": out_prob, "action": action, "reason": "；".join(reasons)}
+
+
+def _load_turnover_183d(review_label: str, sym: str, cutoff_dt: pd.Timestamp) -> float | None:
+    """从原始日线缓存计算考察截止日前 183 个自然日内的港股总成交额（WVR 硬条件使用）。"""
+    p = RAW_DIR / "hist" / f"{review_label}_{sym}.csv"
+    if not p.exists():
+        return None
+    try:
+        h = pd.read_csv(p)
+        dcol = "日期" if "日期" in h.columns else "date"
+        acol = "成交额" if "成交额" in h.columns else "amount"
+        if dcol not in h.columns or acol not in h.columns:
+            return None
+        h[dcol] = pd.to_datetime(h[dcol], errors="coerce")
+        sub = h[(h[dcol] > cutoff_dt - pd.Timedelta(days=183)) & (h[dcol] <= cutoff_dt)]
+        if sub.empty:
+            return None
+        vals = pd.to_numeric(sub[acol], errors="coerce").dropna()
+        return float(vals.sum()) if len(vals) else None
+    except Exception:
+        return None
 
 
 def run_prediction(review_key: str = DEFAULT_REVIEW) -> pd.DataFrame:
@@ -995,6 +1050,9 @@ def run_prediction(review_key: str = DEFAULT_REVIEW) -> pd.DataFrame:
         cum_to_pct = _safe_float(r.get("cum_turnover_pct"), 1.0)
         med_vel = _safe_float(r.get("median_monthly_velocity_pct"), np.nan)
         obs_days = _safe_float(r.get("trading_days"), 0.0)
+        is_foreign_main_listed = sym in KNOWN_FOREIGN_MAIN_LISTED
+        is_foreign_excluded = sym in FOREIGN_GGT_EXCLUDED
+        turnover_183d = _load_turnover_183d(cfg["label"], sym, cutoff_dt) if is_wvr else None
 
         # 流动性补充测试判定（老股按考察期应有完整月数校验，防长期停牌老股伪装新股）
         if is_full_market:
@@ -1080,6 +1138,9 @@ def run_prediction(review_key: str = DEFAULT_REVIEW) -> pd.DataFrame:
             sec_type=str(r.get("sec_type", "")),
             issued_shares_total=_safe_float(r.get("issued_shares_total"), 0.0),
             issued_shares_hk=_safe_float(r.get("issued_shares_hk"), 0.0),
+            is_foreign_main_listed=is_foreign_main_listed,
+            is_foreign_excluded=is_foreign_excluded,
+            turnover_183d=turnover_183d,
         )
         in_prob_list.append(round(scored["in_prob"] * 100, 1))
         out_prob_list.append(round(scored["out_prob"] * 100, 1))

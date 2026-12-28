@@ -31,8 +31,10 @@ from config import (
     FALLBACK_HSCI_IN_MKTCAP_HKD,
     FALLBACK_HSCI_OUT_MKTCAP_HKD,
     FALLBACK_SUPP_DAILY_TURNOVER_HKD,
+    FOREIGN_GGT_EXCLUDED,
     GGT_SMALL_IN_MKTCAP_HKD,
     GGT_SMALL_OUT_MKTCAP_HKD,
+    KNOWN_FOREIGN_MAIN_LISTED,
     MODEL_CONFIG,
     OUTPUT_DIR,
     RAW_DIR,
@@ -62,6 +64,7 @@ HIST_5Y_DIR.mkdir(parents=True, exist_ok=True)
 GROUND_TRUTH_CSV = BACKTEST_DIR / "ground_truth_5y.csv"
 THRESHOLDS_CSV = BACKTEST_DIR / "historical_thresholds_5y.csv"
 ALL_ADJUSTMENTS_CSV = BACKTEST_DIR / "ggt_adjustments_all.csv"
+FAF_SNAPSHOT_CSV = BACKTEST_DIR / "faf_snapshot_5y.csv"
 SNAP_5Y_CSV = BACKTEST_DIR / "snapshot_5y.csv"
 OUT_REPORT_XLSX = OUTPUT_DIR / "港股通模型五年回测误差报告_优化后.xlsx"
 
@@ -223,6 +226,7 @@ def _compute_period_metrics(
     hk_shares: float,
     start_dt: pd.Timestamp,
     end_dt: pd.Timestamp,
+    faf: float = 1.0,
 ) -> dict | None:
     """严格切片 [start_dt, end_dt] 计算考察期市值、换手率达标月数与停牌指标。"""
     sub = df_hist[(df_hist["date"] >= start_dt) & (df_hist["date"] <= end_dt)].copy()
@@ -234,6 +238,14 @@ def _compute_period_metrics(
     active_days = len(active)
     zero_vol_days = trading_days - active_days
 
+    # FAF（自由流通系数）只作用于换手率分母；缺失/非正按 1.0 保守处理
+    try:
+        faf_eff = float(faf)
+    except (TypeError, ValueError):
+        faf_eff = 1.0
+    if not (0.01 <= faf_eff <= 1.0):
+        faf_eff = 1.0
+
     sub["hk_mktcap"] = sub["close"] * hk_shares
     # 非停牌交易日均市值（若全部零成交则回退全体交易日）
     avg_daily_mktcap = float(active["close"].mean() * hk_shares) if active_days > 0 else float(sub["hk_mktcap"].mean())
@@ -242,7 +254,7 @@ def _compute_period_metrics(
     sub["ym"] = sub["date"].dt.to_period("M")
     avg_month_end_mktcap = float(sub.groupby("ym")["hk_mktcap"].last().mean())
 
-    sub["turnover_pct"] = sub["volume"] / hk_shares * 100.0
+    sub["turnover_pct"] = sub["volume"] / (hk_shares * faf_eff) * 100.0
     monthly = sub.groupby("ym").agg(
         med_turnover_pct=("turnover_pct", "median"),
     ).sort_index()
@@ -256,12 +268,15 @@ def _compute_period_metrics(
 
     total_turnover = float(sub["amount"].sum())
     avg_daily_turnover = float(sub["amount"].mean()) if trading_days > 0 else 0.0
+    sub_183 = sub[sub["date"] > (end_dt - pd.Timedelta(days=183))]
+    turnover_183d = float(sub_183["amount"].sum()) if len(sub_183) else 0.0
 
     return {
         "trading_days": trading_days,
         "active_days": active_days,
         "zero_vol_days": zero_vol_days,
         "total_turnover_hkd": total_turnover,
+        "turnover_183d_hkd": turnover_183d,
         "avg_daily_turnover_hkd": avg_daily_turnover,
         "latest_hk_mktcap_hkd": latest_mktcap,
         "avg_daily_hk_mktcap_hkd": avg_daily_mktcap,
@@ -346,6 +361,10 @@ def _score_single_stock_pit(
         issued_shares_hk=_safe_float(row.get("issued_shares_hk"), 0.0),
         is_ah_st=is_ah_st,
         is_pf_issue=is_pf_issue,
+        is_foreign_main_listed=sym in KNOWN_FOREIGN_MAIN_LISTED,
+        is_foreign_excluded=sym in FOREIGN_GGT_EXCLUDED,
+        turnover_183d=_safe_float(row.get("turnover_183d_hkd"), np.nan),
+        review_effective_dt=pd.to_datetime(row.get("effective_date"), errors="coerce"),
     )
     prob = float(res["out_prob"]) if in_ggt_before else float(res["in_prob"])
     return {
@@ -549,6 +568,26 @@ def run_backtest(workers: int = 8) -> pd.DataFrame:
     )
     meta_map = meta_df.set_index("symbol").to_dict(orient="index")
 
+    # 1A：回测换手率分母统一乘以 FAF（自由流通系数）。使用当前 FAF 快照近似历史时点值；
+    # faf_ok=False 或缺失的股票按 FAF=1.0 保守处理，并在结果中标注来源。
+    if not FAF_SNAPSHOT_CSV.exists():
+        raise FileNotFoundError(
+            f"缺少 FAF 快照文件 {FAF_SNAPSHOT_CSV}，请先由 stock_metrics 生成（symbol,estimated_faf,faf_ok）"
+        )
+    faf_df = pd.read_csv(FAF_SNAPSHOT_CSV, dtype={"symbol": str})
+    faf_df["symbol"] = faf_df["symbol"].astype(str).str.zfill(5)
+    faf_map: dict[str, tuple[float, bool, str]] = {}
+    for r in faf_df.itertuples(index=False):
+        ok = str(r.faf_ok).strip().lower() in ("true", "1", "yes")
+        try:
+            val = float(r.estimated_faf)
+        except (TypeError, ValueError):
+            val = 1.0
+        if not (ok and 0.01 <= val <= 1.0):
+            faf_map[r.symbol] = (1.0, False, "缺FAF按1.0")
+        else:
+            faf_map[r.symbol] = (val, True, "estimated_faf(当前快照近似历史)")
+
     # 构建每只股票在各期的真实动作字典 {(symbol, review_label): "ADD" | "REMOVE"}
     action_map: dict[tuple[str, str], str] = {}
     for _, r in gt.iterrows():
@@ -635,7 +674,8 @@ def run_backtest(workers: int = 8) -> pd.DataFrame:
                     skipped_no_hist += 1
                 continue
 
-            pm = _compute_period_metrics(df_h, hk_shares, start_dt, end_dt)
+            faf_val, faf_ok_flag, faf_src = faf_map.get(s, (1.0, False, "缺FAF按1.0"))
+            pm = _compute_period_metrics(df_h, hk_shares, start_dt, end_dt, faf=faf_val)
             if pm is None:
                 if act is not None:
                     skipped_no_hist += 1
@@ -658,6 +698,7 @@ def run_backtest(workers: int = 8) -> pd.DataFrame:
             row_in = dict(meta)
             row_in.update(pm)
             row_in["symbol"] = s
+            row_in["effective_date"] = p_row["effective_date"]
             row_in["sfc_high_conc_pit"] = sfc_pit
             row_in["sfc_hard_block_pit"] = sfc_hard_pit
             row_in["sfc_legacy_warn_pit"] = sfc_legacy_pit
@@ -699,6 +740,9 @@ def run_backtest(workers: int = 8) -> pd.DataFrame:
                     "sfc_high_conc_pit": sfc_pit,
                     "list_date": meta.get("list_date", ""),
                     "pred_reason": pred["pred_reason"],
+                    "faf_used": round(faf_val, 2),
+                    "faf_ok": faf_ok_flag,
+                    "faf_source": faf_src,
                 }
             )
 
@@ -786,7 +830,7 @@ def run_backtest(workers: int = 8) -> pd.DataFrame:
         [
             {"说明项": "回测时间范围", "内容": f"{period_labels[0]} ~ {period_labels[-1]}（共 10 期半年度定期调整，生效日 2022-03 至 2026-09）"},
             {"说明项": "真实标注来源", "内容": "深交所官方《港股通标的证券调整》报表接口（SZSE_SGT_GGTBDTZ），共 518 条真值（ADD 299 / REMOVE 219）"},
-            {"说明项": "防前视偏差措施", "内容": "1) 逐期切片 [start_date, end_date] 日线；2) list_date <= cutoff_date 过滤未上市股；3) sfc_ann_date <= cutoff_date 过滤未来股权集中公告；4) 2024_1231 前用月末均值、起用非停牌日均市值；5) 以全量港股通调整事件表（含季度/临时调出）从当前在池状态逆序回放到各期截止日，重建考察前在池状态"},
+            {"说明项": "防前视偏差措施", "内容": "1) 逐期切片 [start_date, end_date] 日线；2) list_date <= cutoff_date 过滤未上市股；3) sfc_ann_date <= cutoff_date 过滤未来股权集中公告；4) 2024_1231 前用月末均值、起用非停牌日均市值；5) 以全量港股通调整事件表（含季度/临时调出）从当前在池状态逆序回放到各期截止日，重建考察前在池状态；6) 换手率按 FAF 调整（用当前 estimated_faf 快照近似历史时点值，faf_ok=False/缺失按 1.0 并在明细 faf_source 标注）；7) 外国公司按 2023-03-13 生效日 + 港股通排除名单（01913、00486）硬闸门；WVR 用考察前 183 日成交额核验 60 亿硬条件"},
             {"说明项": "静态快照偏差说明", "内容": "免费公开接口缺乏历史时点总股本与历史财报快照，本回测使用当前已发行港股股本与最新财报快照。基本面权重仅 5%-6% 且在远离门槛时高斯衰减至 0，影响极小；但历史配股/供股/拆合股/H股全流通导致的股本变化会直接影响历史市值估算，是部分 FP/FN 的主要来源。"},
             {"说明项": "动态门槛 MAE/MAPE 结论", "内容": f"静态兜底线(92/59亿)跨周期 MAE 达 {static_in_mae:.1f}/{static_out_mae:.1f}亿 (MAPE {static_in_mape:.1f}%/{static_out_mape:.1f}%)；上期滚动基线 MAE 降至 {roll_in_mae:.1f}/{roll_out_mae:.1f}亿 (MAPE {roll_in_mape:.1f}%/{roll_out_mape:.1f}%)，印证全市场动态 94%/96% 测算的必要性。"},
         ]
