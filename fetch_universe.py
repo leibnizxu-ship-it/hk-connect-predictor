@@ -6,6 +6,7 @@ Step 1: 抓取基础选股池与合规排雷名单（全部来自官方公开源
 """
 
 import io
+import os
 import re
 import time
 import warnings
@@ -25,6 +26,15 @@ from config import (
 )
 
 warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
+
+
+def _atomic_to_csv(df: pd.DataFrame, path) -> None:
+    """CSV 原子落盘，防止中途失败留下半截基础名单。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    df.to_csv(tmp, index=False, encoding="utf-8-sig")
+    os.replace(tmp, path)
 
 
 def _get_with_retry(url: str, timeout: int = 30, attempts: int = 4):
@@ -319,7 +329,7 @@ def fetch_ah_list() -> pd.DataFrame:
             old_st_syms = set(cached.loc[cached["is_ah_st"] == True, "symbol"])
         out["is_ah_st"] = out["symbol"].isin(old_st_syms)
 
-    out.to_csv(RAW_DIR / "ah_list.csv", index=False, encoding="utf-8-sig")
+    _atomic_to_csv(out, RAW_DIR / "ah_list.csv")
     st_hits = out[out["is_ah_st"]]
     print(f"    -> A+H 股名单获取完成：{len(out)} 只，其中对应 A 股 ST/*ST 风险：{len(st_hits)} 只")
     if not st_hits.empty:
@@ -350,9 +360,20 @@ def build_universe() -> pd.DataFrame:
     uni = uni.merge(ah_df[["symbol", "is_ah", "is_ah_st"]], on="symbol", how="left")
     uni["is_ah"] = uni["is_ah"].fillna(False).astype(bool)
     uni["is_ah_st"] = uni["is_ah_st"].fillna(False).astype(bool)
+    uni = uni.drop_duplicates(subset=["symbol"]).reset_index(drop=True)
 
     uni["fetched_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    uni.to_csv(RAW_DIR / "universe.csv", index=False, encoding="utf-8-sig")
+    # 基础池完整性门禁：接口返回异常小子集时拒绝覆盖旧 universe.csv，
+    # 防止“看似抓取成功、实则大量股票失去豁免/漏算”的失真继续传播。
+    n_main = len(uni)
+    n_ggt = int(uni["in_current_ggt"].sum())
+    n_ah = int(uni["is_ah"].sum())
+    if n_main < 1500 or n_ggt < 400 or n_ah < 100:
+        raise RuntimeError(
+            f"[FATAL] 基础选股池完整性校验失败：主板 {n_main} 只 / 现行港股通 {n_ggt} 只 / "
+            f"A+H {n_ah} 只（正常量级约 2446 / 667 / 210），拒绝覆盖旧 universe.csv"
+        )
+    _atomic_to_csv(uni, RAW_DIR / "universe.csv")
     print(
         f"[完成] 基础选股池 universe.csv 已保存：主板 {len(uni)} 只，"
         f"其中现行港股通 {int(uni['in_current_ggt'].sum())} 只，"

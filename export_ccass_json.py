@@ -803,7 +803,12 @@ def export_all(
                     payload["search_index"] = payload["search_index"][:new_len]
                     payload["meta"]["search_total"] = len(payload["search_index"])
                     nbytes = _atomic_write_json(p, payload)
-            assert nbytes < MAX_FILE_BYTES, f"{p.name} 体积超限: {nbytes} bytes >= {MAX_FILE_BYTES}"
+            if nbytes >= MAX_FILE_BYTES:
+                raise RuntimeError(
+                    f"{p.name} 体积超限: {nbytes} bytes >= {MAX_FILE_BYTES}"
+                    f"（items={len(payload['items'])}，search={len(payload['search_index'])}）；"
+                    "请先检查 A+H 名单 / 基础选股池数量是否异常，不要直接放宽上限"
+                )
             print(f"[OK] {p.name}: {nbytes/1024:.1f} KB (items={len(payload['items'])}, search={len(payload['search_index'])})")
             reviews_index.append(
                 {

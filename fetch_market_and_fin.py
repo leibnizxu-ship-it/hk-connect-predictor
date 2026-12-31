@@ -9,6 +9,7 @@ Step 2: 抓取个股证券资料、港股股本/市值、考察期日线行情�
 
 import argparse
 import math
+import os
 import random
 import threading
 import time
@@ -43,6 +44,15 @@ from config import (
 _SINA_JS_LOCK = threading.Lock()
 
 
+def _atomic_to_csv(df: pd.DataFrame, path: Path) -> None:
+    """CSV 原子落盘：先写同目录临时文件再 os.replace，避免进程崩溃留下半截缓存。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    df.to_csv(tmp, index=False, encoding="utf-8-sig")
+    os.replace(tmp, path)
+
+
 def fetch_hk_hist_sina_safe(symbol: str, timeout: int = 20) -> pd.DataFrame:
     """线程安全地抓取新浪港股不复权日线，返回与 ak.stock_hk_hist_sina 相同结构的 DataFrame。"""
     url = hk_sina_stock_hist_url.format(symbol)
@@ -50,9 +60,14 @@ def fetch_hk_hist_sina_safe(symbol: str, timeout: int = 20) -> pd.DataFrame:
     resp.raise_for_status()
     payload = resp.text.split("=")[1].split(";")[0].replace('"', "")
     with _SINA_JS_LOCK:
+        # 创建、调用与销毁必须全部在锁内：V8 isolate 的析构若在锁外发生，
+        # 会与其他线程创建 isolate 冲突并触发 FATAL/段错误（-11）。
         ctx = MiniRacer()
-        ctx.eval(hk_js_decode)
-        dict_list = ctx.call("d", payload)
+        try:
+            ctx.eval(hk_js_decode)
+            dict_list = ctx.call("d", payload)
+        finally:
+            del ctx
     data_df = pd.DataFrame(dict_list)
     if data_df.empty:
         return data_df
@@ -296,7 +311,7 @@ def fetch_hist_and_growth_one(
                         df_hist["换手率"] = pd.to_numeric(df_hist["成交量"], errors="coerce") / hk_shares * 100.0
                     else:
                         df_hist["换手率"] = np.nan
-                    df_hist.to_csv(cache_path, index=False, encoding="utf-8-sig")
+                    _atomic_to_csv(df_hist, cache_path)
         except Exception as exc_sina:
             try:
                 df_hist = _retry_call(
@@ -308,7 +323,7 @@ def fetch_hist_and_growth_one(
                     adjust="",
                 )
                 if df_hist is not None and not df_hist.empty:
-                    df_hist.to_csv(cache_path, index=False, encoding="utf-8-sig")
+                    _atomic_to_csv(df_hist, cache_path)
             except Exception as exc_em:
                 row["hist_err"] = f"sina:{str(exc_sina)[:60]} | em:{str(exc_em)[:60]}"
 
@@ -453,19 +468,32 @@ def run_fetch(
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futs = {ex.submit(fetch_profile_and_snapshot_one, s): s for s in todo_snap}
             for fut in tqdm(as_completed(futs), total=len(futs), desc="证券与财务快照"):
-                new_rows.append(fut.result())
+                try:
+                    new_rows.append(fut.result())
+                except Exception as exc:
+                    sym = futs[fut]
+                    print(f"[WARN] {sym} 证券资料抓取线程异常：{type(exc).__name__}: {str(exc)[:100]}", flush=True)
+                    new_rows.append({"symbol": sym, "fin_snap_ok": False})
                 # 每 50 只落盘一次，防止中断丢失
                 if len(new_rows) % 50 == 0:
                     tmp = pd.concat([snap_df, pd.DataFrame(new_rows)], ignore_index=True)
                     tmp = tmp.drop_duplicates(subset=["symbol"], keep="last")
-                    tmp.to_csv(snap_cache_path, index=False, encoding="utf-8-sig")
+                    _atomic_to_csv(tmp, snap_cache_path)
         snap_df = pd.concat([snap_df, pd.DataFrame(new_rows)], ignore_index=True)
         snap_df = snap_df.drop_duplicates(subset=["symbol"], keep="last")
-        snap_df.to_csv(snap_cache_path, index=False, encoding="utf-8-sig")
+        _atomic_to_csv(snap_df, snap_cache_path)
     else:
         print("    -> 快照缓存已覆盖全部目标股票，直接复用。")
 
     merged = uni.merge(snap_df, on="symbol", how="left")
+    if not limit and not symbols and "fin_snap_ok" in merged.columns:
+        snap_ok = merged["fin_snap_ok"].fillna(False).astype(str).str.lower().isin(["true", "1", "yes"]).sum()
+        snap_cov = float(snap_ok) / max(1, len(merged))
+        print(f"[CHECK] 阶段 2A 证券资料覆盖率：{int(snap_ok)}/{len(merged)} = {snap_cov:.1%}", flush=True)
+        if snap_cov < 0.90:
+            raise RuntimeError(
+                f"[FATAL] 阶段 2A 证券资料覆盖率 {snap_cov:.1%} < 90%，拒绝写入残缺指标表"
+            )
 
     # 决定哪些股票需要拉取 12 个月日线 + 多期财报增速
     if full_hist or symbols or limit:
@@ -510,18 +538,37 @@ def run_fetch(
                 for _, row in todo_hist.iterrows()
             }
             for fut in tqdm(as_completed(futs), total=len(futs), desc="日线行情与财报增速"):
-                new_m.append(fut.result())
+                try:
+                    new_m.append(fut.result())
+                except Exception as exc:
+                    sym = futs[fut]
+                    print(f"[WARN] {sym} 日线抓取线程异常：{type(exc).__name__}: {str(exc)[:100]}", flush=True)
+                    new_m.append({"symbol": sym, "hist_ok": False, "growth_ok": False, "hist_err": f"{type(exc).__name__}: {str(exc)[:100]}"})
                 if len(new_m) % 50 == 0:
                     tmp = pd.concat([m_df, pd.DataFrame(new_m)], ignore_index=True)
                     tmp = tmp.drop_duplicates(subset=["symbol"], keep="last")
-                    tmp.to_csv(metrics_cache_path, index=False, encoding="utf-8-sig")
+                    _atomic_to_csv(tmp, metrics_cache_path)
         m_df = pd.concat([m_df, pd.DataFrame(new_m)], ignore_index=True)
         m_df = m_df.drop_duplicates(subset=["symbol"], keep="last")
-        m_df.to_csv(metrics_cache_path, index=False, encoding="utf-8-sig")
+        _atomic_to_csv(m_df, metrics_cache_path)
     else:
         print("    -> 日线与财报增速缓存已覆盖全部目标股票，直接复用。")
 
     final_df = merged.merge(m_df, on="symbol", how="left")
+    # 阶段 2B 覆盖率门禁：目标股票中至少 90% 抓到日线，避免部分失败产出残缺概率
+    if not limit and not symbols and not hist_targets.empty:
+        if "hist_ok" in final_df.columns:
+            got_hist = final_df.loc[
+                final_df["symbol"].isin(set(hist_targets["symbol"])), "hist_ok"
+            ].fillna(False).astype(str).str.lower().isin(["true", "1", "yes"]).sum()
+        else:
+            got_hist = 0
+        hist_cov = float(got_hist) / max(1, len(hist_targets))
+        print(f"[CHECK] 阶段 2B 日线覆盖率：{int(got_hist)}/{len(hist_targets)} = {hist_cov:.1%}", flush=True)
+        if hist_cov < 0.90:
+            raise RuntimeError(
+                f"[FATAL] 阶段 2B 日线覆盖率 {hist_cov:.1%} < 90%，拒绝写入残缺指标表"
+            )
     # 对于未拉日线的微盘股，用当前港股市值回填日均港股市值用于全市场累计占比分母
     final_df["effective_hk_mktcap_hkd"] = final_df["avg_daily_hk_mktcap_hkd"].fillna(
         final_df["spot_hk_mktcap_hkd"]
@@ -534,11 +581,11 @@ def run_fetch(
         updated_syms = set(final_df["symbol"])
         combined = pd.concat([old_full[~old_full["symbol"].isin(updated_syms)], final_df], ignore_index=True)
         combined = combined.sort_values("symbol").reset_index(drop=True)
-        combined.to_csv(out_path, index=False, encoding="utf-8-sig")
+        _atomic_to_csv(combined, out_path)
         print(f"[完成] 已增量刷新 {len(updated_syms)} 只股票并合并回全市场指标表：{out_path}（总计 {len(combined)} 只）")
         return combined
 
-    final_df.to_csv(out_path, index=False, encoding="utf-8-sig")
+    _atomic_to_csv(final_df, out_path)
     print(f"[完成] 合并指标表已保存至：{out_path}（共 {len(final_df)} 只）")
     return final_df
 

@@ -20,7 +20,8 @@ concurrency:
 jobs:
   forecast-and-sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # 单次全市场抓取+回测约 45 分钟；允许抓数子进程失败自动重试一次，留足时间余量。
+    timeout-minutes: 120
 
     steps:
       - name: Checkout hk-connect-predictor
@@ -95,14 +96,27 @@ jobs:
           SCP_OPTS="-i ~/.ssh/deploy_key -P $SSH_PORT -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20"
 
           echo "[SYNC] 准备远端目录并原子替换至 ${SSH_USER}@${TENCENT_HOST}:${REMOTE_DIR}"
-          ssh $SSH_OPTS "${SSH_USER}@${TENCENT_HOST}" "mkdir -p '${REMOTE_DIR}/.staging'"
-          scp $SCP_OPTS ./web_connect_out/*.json "${SSH_USER}@${TENCENT_HOST}:${REMOTE_DIR}/.staging/"
-          ssh $SSH_OPTS "${SSH_USER}@${TENCENT_HOST}" "
-            set -e
-            cd '${REMOTE_DIR}'
-            mv -f .staging/*.json .
-            rmdir .staging
-            if [ \"\$(id -u)\" = \"0\" ]; then chown -R 1000:1000 '${REMOTE_DIR}'; fi
-            ls -lh '${REMOTE_DIR}'
-          "
+          synced=0
+          for attempt in 1 2 3; do
+            if ssh $SSH_OPTS "${SSH_USER}@${TENCENT_HOST}" "mkdir -p '${REMOTE_DIR}/.staging'" \
+              && scp $SCP_OPTS ./web_connect_out/*.json "${SSH_USER}@${TENCENT_HOST}:${REMOTE_DIR}/.staging/" \
+              && ssh $SSH_OPTS "${SSH_USER}@${TENCENT_HOST}" "
+                set -e
+                cd '${REMOTE_DIR}'
+                mv -f .staging/*.json .
+                rmdir .staging
+                if [ \"\$(id -u)\" = \"0\" ]; then chown -R 1000:1000 '${REMOTE_DIR}'; fi
+                ls -lh '${REMOTE_DIR}'
+              "; then
+              synced=1
+              break
+            fi
+            if [ "$attempt" = "3" ]; then
+              echo "[ERROR] 腾讯云同步连续 3 次失败"
+              exit 1
+            fi
+            echo "[WARN] 腾讯云同步第 ${attempt}/3 次失败，5 秒后重试"
+            sleep 5
+          done
+          [ "$synced" = "1" ]
           echo "[DONE] 已原子推送至腾讯云，ccass-app 将按 mtime 自动热加载（无需重启容器）。"

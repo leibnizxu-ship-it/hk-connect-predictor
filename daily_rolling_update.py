@@ -16,6 +16,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from datetime import date, datetime
 from pathlib import Path
 
@@ -25,17 +26,27 @@ from config import BASE_DIR, RAW_DIR, get_upcoming_reviews
 from export_ccass_json import DEFAULT_DEMO_OUT, MAX_FILE_BYTES, export_all
 
 
-def _run_step(cmd: list[str], title: str, allow_fail: bool = False) -> bool:
-    print(f"\n[STEP] {title}\n  cmd: {' '.join(cmd)}", flush=True)
-    res = subprocess.run(cmd, cwd=str(BASE_DIR))
-    if res.returncode != 0:
+def _run_step(cmd: list[str], title: str, allow_fail: bool = False, retries: int = 0) -> bool:
+    """运行子进程步骤；retries>0 时对失败（含 SIGSEGV 等信号退出）自动重试。"""
+    last_code = 1
+    for attempt in range(retries + 1):
+        if attempt:
+            print(f"[RETRY] {title} 第 {attempt + 1}/{retries + 1} 次尝试 ...", flush=True)
+            time.sleep(3)
+        print(f"\n[STEP] {title}\n  cmd: {' '.join(cmd)}", flush=True)
+        res = subprocess.run(cmd, cwd=str(BASE_DIR))
+        last_code = res.returncode
+        if res.returncode == 0:
+            return True
         msg = f"[ERROR] {title} exited with code {res.returncode}"
+        if attempt < retries:
+            print(msg + f"；准备重试（{attempt + 1}/{retries}）", flush=True)
+            continue
         if allow_fail:
             print(msg + "（allow_fail=True，回退使用已有缓存继续）", flush=True)
             return False
         print(msg + "；终止导出，避免把陈旧缓存当最新快照同步上线", flush=True)
-        raise SystemExit(res.returncode)
-    return True
+    raise SystemExit(last_code)
 
 
 def main() -> None:
@@ -56,7 +67,7 @@ def main() -> None:
 
     if not args.skip_fetch:
         # 1. 刷新基础证券池（HKEX + 现行港股通 + SFC + A+H）
-        _run_step([py, "fetch_universe.py"], "刷新港股主板证券池与监管排雷名单")
+        _run_step([py, "fetch_universe.py"], "刷新港股主板证券池与监管排雷名单", retries=1)
 
     semi_reviews = [r["id"] for r in upcoming if r["engine"] == "semi"]
     for rev in semi_reviews:
@@ -64,6 +75,7 @@ def main() -> None:
             _run_step(
                 [py, "fetch_market_and_fin.py", "--review", rev, "--workers", str(args.workers), "--refresh"],
                 f"增量刷新 {rev} 全市场日线与指标",
+                retries=1,
             )
         if not args.skip_semi_model:
             metrics_csv = RAW_DIR / f"stock_metrics_{rev}.csv"
@@ -124,6 +136,11 @@ def main() -> None:
     # 4. 校验输出完整性（零 NaN、单文件 < 90KB、index.json 与所有引用文件齐全）
     idx_path = args.out_dir / "index.json"
     idx = json.loads(idx_path.read_text(encoding="utf-8"))
+    expected_ids = {r["id"] for r in upcoming} | {"history"}
+    present_ids = {r.get("id") for r in idx.get("reviews", [])}
+    missing_ids = sorted(expected_ids - present_ids)
+    if missing_ids:
+        raise SystemExit(f"[FATAL] 导出快照缺少必需条目：{missing_ids}；拒绝发布不完整快照")
     for r in idx.get("reviews", []):
         fp = args.out_dir / r["file"]
         assert fp.exists(), f"缺失快照文件: {fp}"
