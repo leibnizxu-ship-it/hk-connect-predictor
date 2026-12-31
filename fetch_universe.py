@@ -242,14 +242,70 @@ def _match_ah_is_st(hk_name: str, st_bases: set[str], normal_a_names: set[str]) 
     return False
 
 
+def _read_cached_ah_list() -> pd.DataFrame | None:
+    """读取本地缓存的 A+H 名单，供接口异常/返回不完整时兜底。"""
+    p = RAW_DIR / "ah_list.csv"
+    if not p.exists():
+        return None
+    try:
+        d = pd.read_csv(p)
+        if d.empty or "symbol" not in d.columns or "name_cn_ah" not in d.columns:
+            return None
+        d = d.copy()
+        d["symbol"] = d["symbol"].astype(str).str.zfill(5)
+        d = d[d["symbol"].str.len() == 5].drop_duplicates(subset=["symbol"])
+        if d.empty:
+            return None
+        d["is_ah"] = True
+        if "is_ah_st" not in d.columns:
+            d["is_ah_st"] = False
+        else:
+            d["is_ah_st"] = d["is_ah_st"].map(
+                lambda v: str(v).strip().lower() in ("true", "1", "yes")
+            )
+        return d[["symbol", "name_cn_ah", "is_ah", "is_ah_st"]].reset_index(drop=True)
+    except Exception:
+        return None
+
+
 def fetch_ah_list() -> pd.DataFrame:
-    """抓取全量 A+H 股名单（腾讯财经接口，无限流风险），并附加 A 股 ST/*ST 风险校验字段 is_ah_st。"""
+    """抓取全量 A+H 股名单（腾讯财经接口），带完整性校验、重试与缓存兜底。"""
     print("[4/4] 正在抓取全量 A+H 股清单及 A 股 ST/*ST 风险校验 ...")
-    df = ak.stock_zh_ah_name_tx()
-    df["symbol"] = df["代码"].apply(_norm_hk_code)
-    df = df[df["symbol"].str.len() == 5].drop_duplicates(subset=["symbol"])
-    out = df[["symbol", "名称"]].rename(columns={"名称": "name_cn_ah"}).copy()
-    out["is_ah"] = True
+    cached = _read_cached_ah_list()
+    cached_n = len(cached) if cached is not None else 0
+    out = None
+    last_err = ""
+    for attempt in range(3):
+        try:
+            df = ak.stock_zh_ah_name_tx()
+            if df is None or df.empty or "代码" not in df.columns or "名称" not in df.columns:
+                raise ValueError("A+H 接口返回为空或缺少必要字段")
+            df = df.copy()
+            df["symbol"] = df["代码"].apply(_norm_hk_code)
+            df = df[df["symbol"].str.len() == 5].drop_duplicates(subset=["symbol"])
+            cand = df[["symbol", "名称"]].rename(columns={"名称": "name_cn_ah"}).copy()
+            cand["is_ah"] = True
+            # 腾讯接口偶发只返回几十只（曾出现 26 只 vs 正常 211 只），
+            # 这会丢失 A+H 豁免并生成失真预测/超大 JSON，必须先拦截。
+            min_expected = max(100, int(cached_n * 0.8)) if cached_n else 100
+            if len(cand) < min_expected:
+                raise ValueError(
+                    f"A+H 接口返回仅 {len(cand)} 只，低于完整性阈值 {min_expected}（缓存 {cached_n} 只）"
+                )
+            out = cand
+            break
+        except Exception as exc:
+            last_err = str(exc)
+            print(f"    -> [WARN] A+H 股名单抓取异常（第 {attempt + 1}/3 次）：{last_err}")
+            if attempt < 2:
+                time.sleep(2 + attempt * 2)
+
+    if out is None:
+        if cached is not None and len(cached) >= 100:
+            print(f"    -> [WARN] A+H 接口连续异常（{last_err}），复用本地缓存 {len(cached)} 只")
+            out = cached.copy()
+        else:
+            raise RuntimeError(f"A+H 股名单抓取失败且无可用本地缓存（{last_err}），终止以避免生成失真预测")
 
     st_bases, normal_a_names = _fetch_a_share_st_names()
     if st_bases:
@@ -259,15 +315,8 @@ def fetch_ah_list() -> pd.DataFrame:
     else:
         # 超时兜底：复用本地 ah_list.csv 中已有的 is_ah_st 标记
         old_st_syms: set[str] = set()
-        old_ah_path = RAW_DIR / "ah_list.csv"
-        if old_ah_path.exists():
-            try:
-                old_ah = pd.read_csv(old_ah_path, dtype={"symbol": str})
-                old_ah["symbol"] = old_ah["symbol"].str.zfill(5)
-                if "is_ah_st" in old_ah.columns:
-                    old_st_syms = set(old_ah.loc[old_ah["is_ah_st"] == True, "symbol"])
-            except Exception:
-                pass
+        if cached is not None:
+            old_st_syms = set(cached.loc[cached["is_ah_st"] == True, "symbol"])
         out["is_ah_st"] = out["symbol"].isin(old_st_syms)
 
     out.to_csv(RAW_DIR / "ah_list.csv", index=False, encoding="utf-8-sig")
